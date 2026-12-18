@@ -1,0 +1,26 @@
+# Output and data (raws, JPEGs, JSON sidecars)
+*.raw
+*.npy
+*.npz
+*.jpg
+*.jpeg
+*.dng
+*.DNG
+*.ARW
+*.NEF
+*.RAF
+*.ORF
+out/
+data/
+hdr_out/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
