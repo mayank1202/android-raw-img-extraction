@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S24 raw tools</title>
+<style>
+:root { --bg:#f5f6f8; --panel:#fff; --line:#d8dce3; --ink:#1c2230; --muted:#667085;
+        --accent:#2563eb; --bad:#b42318; --ok:#067647; --warn:#b54708; --mono: ui-monospace, Menlo, Consolas, monospace; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#13161b; --panel:#1c2028; --line:#343b48; --ink:#e5e8ee; --muted:#98a2b3; --accent:#6ea8ff; --bad:#f97066; --ok:#47cd89; --warn:#fdb022; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+header h1 { font-size:16px; margin:0; }
+#conn { margin-left:auto; color:var(--muted); font-size:12px; }
+main { display:grid; grid-template-columns: minmax(300px, 1fr) minmax(340px, 1.15fr); gap:12px; padding:12px; height: calc(100% - 50px); }
+section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; min-height:0; }
+h2 { font-size:14px; margin:0 0 8px; }
+h3 { font-size:13px; margin:14px 0 6px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.03em; }
+.row { display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap; }
+input[type=text], input[type=number], select { flex:1; min-width:0; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); font:inherit; }
+input[type=number] { flex:0 0 110px; }
+button { padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font:inherit; cursor:pointer; }
+button:hover:not(:disabled) { border-color:var(--accent); }
+button:disabled { opacity:.45; cursor:default; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.list { list-style:none; margin:0; padding:0; border:1px solid var(--line); border-radius:6px; max-height:300px; overflow:auto; }
+.list li { display:flex; align-items:center; gap:8px; padding:5px 8px; border-bottom:1px solid var(--line); }
+.list li:last-child { border-bottom:none; }
+.list li.dir { cursor:pointer; font-weight:500; }
+.list li.dir:hover, .list li.file:hover { background:var(--bg); }
+.list .size { margin-left:auto; color:var(--muted); font-size:12px; white-space:nowrap; }
+.small .list, ul.small { font-size:12px; }
+.name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.muted { color:var(--muted); }
+.raw-tag { font-size:11px; color:var(--accent); border:1px solid var(--accent); border-radius:4px; padding:0 4px; }
+.tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+.tabs button[aria-selected=true] { background:var(--accent); border-color:var(--accent); color:#fff; }
+form .field { display:flex; gap:8px; align-items:center; margin-bottom:6px; }
+form .field label { width:170px; color:var(--muted); font-size:13px; flex:0 0 170px; }
+form .field.check label { width:auto; flex:1; color:var(--ink); }
+form .field input[type=checkbox] { width:16px; height:16px; }
+form .field input[type=text], form .field select { flex:1; }
+pre#log { background:#0e1116; color:#d6dbe4; font:12px/1.45 var(--mono); padding:10px; border-radius:6px; min-height:160px; max-height:340px; overflow:auto; white-space:pre-wrap; word-break:break-all; margin:0; }
+.status-running { color:var(--warn); } .status-done { color:var(--ok); } .status-failed, .status-cancelled { color:var(--bad); }
+.cmd { font:11px/1.4 var(--mono); color:var(--muted); word-break:break-all; margin:4px 0 8px; }
+.err { color:var(--bad); min-height:1.2em; font-size:13px; margin:6px 0; }
+a.out { color:var(--accent); text-decoration:none; }
+a.out:hover { text-decoration:underline; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; height:auto; } section { overflow:visible; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>S24 raw tools</h1>
+  <span id="conn">connecting…</span>
+</header>
+
+<main>
+  <section id="browse">
+    <h2>1 · Choose files</h2>
+    <div class="row">
+      <button id="up" title="Parent folder">↑</button>
+      <input id="path" type="text" placeholder="Folder path (e.g. C:\Photos or /home/me/photos)">
+      <button id="go">Open</button>
+    </div>
+    <div id="listing" class="list"></div>
+    <div class="row" style="margin-top:6px">
+      <button id="selraw">Select all RAW here</button>
+      <button id="clearsel">Clear selection</button>
+    </div>
+    <h3>Selected (<span id="selcount">0</span>)</h3>
+    <ul id="selected" class="list small"></ul>
+    <div class="row" style="margin-top:6px">
+      <input id="extra" type="text" placeholder="Or type a full file or folder path">
+      <button id="addextra">Add</button>
+    </div>
+    <div id="browse-err" class="err"></div>
+  </section>
+
+  <section>
+    <h2>2 · Run a tool</h2>
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <form id="form" onsubmit="return false;"></form>
+    <div class="row" style="margin-top:8px">
+      <button id="run" class="primary">Run</button>
+      <button id="cancel" disabled>Cancel</button>
+    </div>
+    <div id="run-err" class="err"></div>
+
+    <h3>Jobs</h3>
+    <ul id="jobs" class="list small"></ul>
+
+    <h3>Log <span id="jobtitle" class="muted"></span></h3>
+    <div class="cmd" id="cmd"></div>
+    <pre id="log">Run a tool to see its output here.</pre>
+
+    <h3>Output files</h3>
+    <ul id="outputs" class="list small"></ul>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ---------- tool definitions: the form is generated from these ----------
+const TOOLS = {
+  extract: { label: "Extract mosaic", uses: "inputs", fields: [
+    { n: "out_dir", l: "Output folder", t: "text", p: "next to each input" },
+    { n: "backend", l: "Backend", t: "select", o: ["auto", "rawpy", "tifffile", "builtin"], d: "auto" },
+    { n: "crop", l: "Crop", t: "select", o: ["visible", "full", "default"], d: "visible" },
+    { n: "recursive", l: "Include sub-folders", t: "check" },
+    { n: "no_jpeg", l: "Skip embedded JPEG", t: "check" } ] },
+  inspect: { label: "Inspect file", uses: "inputs", fields: [] },
+  dng: { label: "DNG → sensorsim", uses: "inputs", fields: [
+    { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training" },
+    { n: "out_dir", l: "Output folder", t: "text", p: "default folder" },
+    { n: "crop", l: "Crop", t: "select", o: ["auto", "active", "default", "full"], d: "auto" },
+    { n: "base_iso", l: "Base ISO (optional)", t: "text", p: "lowest ISO" },
+    { n: "sensorsim", l: "sensorsim path (optional)", t: "text" } ] },
+  hdr: { label: "HDR burst merge", uses: "inputs", fields: [
+    { n: "out_dir", l: "Output folder", t: "text", p: "hdr_out next to first file" },
+    { n: "name", l: "Output name", t: "text", p: "<reference>_hdr" },
+    { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16 },
+    { n: "sat_frac", l: "Saturation fraction", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01 },
+    { n: "info", l: "Only print metadata table", t: "check" } ] },
+  decompand: { label: "Decompand + tone map", uses: "none", fields: [
+    { n: "meta", l: "*_meta.json path", t: "text", p: "e.g. out/photo_meta.json", req: true },
+    { n: "output_bitdepth", l: "Output bit depth", t: "number", d: 8, min: 1, max: 16 },
+    { n: "gamma", l: "Gamma", t: "number", d: 2.2, min: 0.01, max: 10, step: 0.1 },
+    { n: "black_before", l: "Black level before decompanding", t: "check" },
+    { n: "intermediates", l: "Save intermediate mosaics", t: "check" } ] },
+};
+
+// ---------- state ----------
+const state = { folder: "", selected: [], tool: "extract", jobId: null, pollTimer: null };
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const c of kids) e.append(c);
+  return e;
+};
+const fmtSize = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+const fmtTime = (t) => t ? new Date(t * 1000).toLocaleTimeString() : "";
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+// ---------- file browser ----------
+async function openFolder(path) {
+  $("browse-err").textContent = "";
+  try {
+    const d = await api("/api/browse?path=" + encodeURIComponent(path || ""));
+    state.folder = d.path;
+    $("path").value = d.path;
+    const list = $("listing");
+    list.innerHTML = "";
+    if (d.parent) list.append(el("li", { class: "dir", onclick: () => openFolder(d.parent) },
+      el("span", { class: "name" }, "⬑ .. (up)")));
+    for (const dir of d.dirs) list.append(el("li", { class: "dir", onclick: () => openFolder(dir.path) },
+      el("span", { class: "name" }, "📁 " + dir.name)));
+    for (const f of d.files) {
+      const cb = el("input", { type: "checkbox", onclick: (ev) => ev.stopPropagation(),
+        onchange: (ev) => toggle(f.path, ev.target.checked) });
+      cb.checked = state.selected.includes(f.path);
+      list.append(el("li", { class: "file" }, cb,
+        el("span", { class: "name", title: f.path }, f.name),
+        f.raw ? el("span", { class: "raw-tag" }, "RAW") : null,
+        el("span", { class: "size" }, fmtSize(f.size))));
+    }
+    if (!d.dirs.length && !d.files.length) list.append(el("li", { class: "muted" }, "(empty folder)"));
+  } catch (e) { $("browse-err").textContent = e.message; }
+}
+
+function toggle(path, on) {
+  const i = state.selected.indexOf(path);
+  if (on && i < 0) state.selected.push(path);
+  if (!on && i >= 0) state.selected.splice(i, 1);
+  renderSelected();
+}
+
+function renderSelected() {
+  $("selcount").textContent = state.selected.length;
+  const ul = $("selected");
+  ul.innerHTML = "";
+  for (const p of state.selected) {
+    ul.append(el("li", {},
+      el("span", { class: "name", title: p }, p),
+      el("button", { style: "margin-left:auto", onclick: () => toggle(p, false) }, "✕")));
+  }
+  if (!state.selected.length) ul.append(el("li", { class: "muted" }, "Nothing selected yet."));
+  // keep checkboxes in the listing in sync
+  document.querySelectorAll("#listing li.file").forEach((li) => {
+    const cb = li.querySelector("input");
+    const name = li.querySelector(".name").title;
+    if (cb) cb.checked = state.selected.includes(name);
+  });
+}
+
+// ---------- tool form ----------
+function renderTabs() {
+  const tabs = $("tabs");
+  tabs.innerHTML = "";
+  for (const [key, t] of Object.entries(TOOLS)) {
+    tabs.append(el("button", { role: "tab", "aria-selected": String(key === state.tool),
+      onclick: () => { state.tool = key; renderTabs(); renderForm(); } }, t.label));
+  }
+}
+
+function renderForm() {
+  const t = TOOLS[state.tool];
+  const form = $("form");
+  form.innerHTML = "";
+  if (t.uses === "inputs") {
+    form.append(el("div", { class: "muted", style: "margin-bottom:8px" },
+      "Inputs: the files selected on the left (" + state.selected.length + ")."));
+  }
+  if (!t.fields.length) form.append(el("div", { class: "muted" }, "No options. Uses the selected files."));
+  for (const f of t.fields) {
+    let input;
+    if (f.t === "select") {
+      input = el("select", { id: "f_" + f.n }, ...f.o.map((o) => el("option", { value: o, selected: o === f.d ? "" : null }, o)));
+    } else if (f.t === "check") {
+      input = el("input", { type: "checkbox", id: "f_" + f.n });
+      form.append(el("div", { class: "field check" }, input, el("label", { for: "f_" + f.n }, f.l)));
+      continue;
+    } else if (f.t === "number") {
+      input = el("input", { type: "number", id: "f_" + f.n, value: f.d ?? "", min: f.min, max: f.max, step: f.step || 1 });
+    } else {
+      input = el("input", { type: "text", id: "f_" + f.n, placeholder: f.p || "", value: "" });
+    }
+    form.append(el("div", { class: "field" }, el("label", { for: "f_" + f.n }, f.l + (f.req ? " *" : "")), input));
+  }
+}
+
+function collectParams() {
+  const t = TOOLS[state.tool];
+  const params = {};
+  for (const f of t.fields) {
+    const node = $("f_" + f.n);
+    if (!node) continue;
+    params[f.n] = f.t === "check" ? node.checked : node.value;
+  }
+  if (t.uses === "inputs") params.inputs = state.selected.slice();
+  return params;
+}
+
+async function runTool() {
+  $("run-err").textContent = "";
+  const t = TOOLS[state.tool];
+  const params = collectParams();
+  const missing = t.fields.filter((f) => f.req && !String(params[f.n] || "").trim()).map((f) => f.l);
+  if (missing.length) { $("run-err").textContent = "Required: " + missing.join(", "); return; }
+  try {
+    const { id } = await api("/api/run", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tool: state.tool, params }) });
+    selectJob(id);
+    refreshJobs();
+  } catch (e) { $("run-err").textContent = e.message; }
+}
+
+// ---------- jobs ----------
+async function refreshJobs() {
+  try {
+    const { jobs } = await api("/api/jobs");
+    const ul = $("jobs");
+    ul.innerHTML = "";
+    if (!jobs.length) ul.append(el("li", { class: "muted" }, "No jobs yet."));
+    for (const j of jobs) {
+      ul.append(el("li", { class: "dir", onclick: () => selectJob(j.id) },
+        el("span", { class: "status-" + j.status }, j.status),
+        el("span", { class: "name" }, TOOLS[j.tool] ? TOOLS[j.tool].label : j.tool),
+        el("span", { class: "size" }, fmtTime(j.started))));
+    }
+  } catch (e) { /* server restarting */ }
+}
+
+async function selectJob(id) {
+  state.jobId = id;
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  await pollJob();
+  state.pollTimer = setInterval(pollJob, 1000);
+}
+
+async function pollJob() {
+  if (!state.jobId) return;
+  try {
+    const j = await api("/api/job?id=" + encodeURIComponent(state.jobId));
+    $("jobtitle").textContent = "· " + j.id + " · " + j.status + (j.returncode !== null && j.returncode !== undefined ? " (exit " + j.returncode + ")" : "");
+    $("cmd").textContent = "python " + j.command;
+    const log = $("log");
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+    log.textContent = j.log.join("\n") || (j.status === "running" ? "starting…" : "(no output)");
+    if (atBottom) log.scrollTop = log.scrollHeight;
+    $("cancel").disabled = j.status !== "running";
+    const out = $("outputs");
+    out.innerHTML = "";
+    if (!j.outputs.length) out.append(el("li", { class: "muted" }, j.status === "running" ? "…" : "No output files found."));
+    for (const f of j.outputs) out.append(el("li", {},
+      el("span", { class: "name", title: f.path }, f.name),
+      el("span", { class: "size" }, fmtSize(f.size))));
+    if (j.status !== "running") {
+      clearInterval(state.pollTimer); state.pollTimer = null;
+      refreshJobs();
+    }
+  } catch (e) { $("run-err").textContent = e.message; }
+}
+
+async function cancelJob() {
+  if (!state.jobId) return;
+  await api("/api/cancel", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: state.jobId }) }).catch(() => {});
+}
+
+// ---------- wiring ----------
+function addExtra() {
+  const v = $("extra").value.trim();
+  if (!v) return;
+  if (!state.selected.includes(v)) state.selected.push(v);
+  $("extra").value = "";
+  renderSelected();
+}
+
+function parentOf(path) {
+  const m = path.match(/^(.*)[\\/][^\\/]*$/);
+  return m && m[1] ? m[1] : path;
+}
+
+$("go").onclick = () => openFolder($("path").value.trim());
+$("path").onkeydown = (e) => { if (e.key === "Enter") openFolder($("path").value.trim()); };
+$("up").onclick = () => { if (state.folder) openFolder(parentOf(state.folder)); };
+$("selraw").onclick = async () => {
+  try {
+    const d = await api("/api/browse?path=" + encodeURIComponent(state.folder || ""));
+    for (const f of d.files) if (f.raw && !state.selected.includes(f.path)) state.selected.push(f.path);
+    renderSelected(); openFolder(state.folder);
+  } catch (e) { $("browse-err").textContent = e.message; }
+};
+$("clearsel").onclick = () => { state.selected = []; renderSelected(); };
+$("addextra").onclick = addExtra;
+$("extra").onkeydown = (e) => { if (e.key === "Enter") addExtra(); };
+$("run").onclick = runTool;
+$("cancel").onclick = cancelJob;
+
+(async function init() {
+  renderTabs(); renderForm(); renderSelected();
+  try {
+    const h = await api("/api/health");
+    $("conn").textContent = "connected · scripts: " + h.scripts;
+    const d = await api("/api/browse");
+    await openFolder(d.path);
+  } catch (e) { $("conn").textContent = "server not reachable"; }
+  refreshJobs();
+  setInterval(refreshJobs, 4000);
+})();
+</script>
+</body>
+</html>

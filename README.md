@@ -13,6 +13,19 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 
+## Browser GUI
+
+A local web page for the same tools: pick files in a folder tree, choose a tool, run it, and read
+the live log and output files. It runs on Python 3 alone (no extra packages), on Windows, macOS
+and Linux.
+
+```
+python gui/server.py --open        # opens http://127.0.0.1:8765 in your browser
+```
+
+It binds to 127.0.0.1 only and rejects requests from other hosts. It can read and write any file
+your user account can, so don't expose it to a network.
+
 ## Install
 
 ```
