@@ -15,16 +15,29 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 
 ## Browser GUI
 
-A local web page for the same tools: pick files in a folder tree, choose a tool, run it, and read
-the live log and output files. It runs on Python 3 alone (no extra packages), on Windows, macOS
-and Linux.
+A local web page for the same tools. It runs on Python 3 and works on Windows, macOS and Linux.
 
 ```
-python gui/server.py --open        # opens http://127.0.0.1:8765 in your browser
+python gui/server.py --open        # starts the server and opens http://127.0.0.1:8765
 ```
 
-It binds to 127.0.0.1 only and rejects requests from other hosts. It can read and write any file
-your user account can, so don't expose it to a network.
+Without `--open`, start the server and visit that address yourself.
+
+- **Pick captures:** browse folders, filter, and click (Shift+click for a range). DNGs show ISO,
+  shutter and whether the paired JPEG is present.
+- **HDR bursts are found for you:** bracketed DNGs (Open Camera `_0/_1/_2` names, or frames shot
+  within 3 s) appear as a card with their EV spread. Click **Merge now**.
+- **It suggests the tool:** the right panel says which tool fits the selection and why, and the
+  plan line says exactly what will be written where before you press **Run**.
+- **Every option is explained**, with rarely used ones under *Advanced*. Your options, folder and
+  recent folders are remembered.
+- **Results:** live log, plain-language hints when a run fails, output files marked *new*, quick
+  previews of DNGs and `.raw` mosaics, one-click **Decompand** on an HDR/extract JSON, and
+  **Open folder** in your file manager.
+
+The server binds to 127.0.0.1 only and rejects other hosts. It can read and write any file your
+user account can, so don't expose it to a network. numpy (already needed by the scripts) enables
+the ISO/shutter columns and previews.
 
 ## Install
 

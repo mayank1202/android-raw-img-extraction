@@ -245,7 +245,9 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
             "suggested_decompanded_bitdepth": rec["mode"]["linear_bits"],
             "kneepoints": comp["knees"],
             "black_level_2x2": comp["b2"].tolist(),
-            "white_level": comp["wref"],
+            # top of the merged linear range, so decompand.py keeps the recovered highlights
+            # (the sensorsim white_level above stays the reference frame's white)
+            "white_level": float(comp["knees"][-1][1]),
         },
         "hdr_burst": hdr,
         "dng": {

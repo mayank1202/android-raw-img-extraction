@@ -4,370 +4,708 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>S24 raw tools</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E%F0%9F%93%B7%3C/text%3E%3C/svg%3E">
 <style>
-:root { --bg:#f5f6f8; --panel:#fff; --line:#d8dce3; --ink:#1c2230; --muted:#667085;
+:root { --bg:#f4f5f7; --panel:#fff; --line:#dde1e7; --ink:#1c2230; --muted:#667085; --soft:#eef2ff;
         --accent:#2563eb; --bad:#b42318; --ok:#067647; --warn:#b54708; --mono: ui-monospace, Menlo, Consolas, monospace; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg:#13161b; --panel:#1c2028; --line:#343b48; --ink:#e5e8ee; --muted:#98a2b3; --accent:#6ea8ff; --bad:#f97066; --ok:#47cd89; --warn:#fdb022; }
+  :root { --bg:#12151a; --panel:#1b1f27; --line:#323947; --ink:#e5e8ee; --muted:#98a2b3; --soft:#1f2a44;
+          --accent:#6ea8ff; --bad:#f97066; --ok:#47cd89; --warn:#fdb022; }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
-header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+header { display:flex; align-items:center; gap:12px; padding:9px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
 header h1 { font-size:16px; margin:0; }
 #conn { margin-left:auto; color:var(--muted); font-size:12px; }
-main { display:grid; grid-template-columns: minmax(300px, 1fr) minmax(340px, 1.15fr); gap:12px; padding:12px; height: calc(100% - 50px); }
-section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; min-height:0; }
-h2 { font-size:14px; margin:0 0 8px; }
-h3 { font-size:13px; margin:14px 0 6px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.03em; }
+main { display:grid; grid-template-columns: minmax(340px, 1fr) minmax(380px, 1.1fr); gap:12px; padding:12px; height: calc(100% - 48px); }
+section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; overflow:auto; min-height:0; }
+h2 { font-size:15px; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
+h2 .step { background:var(--accent); color:#fff; border-radius:50%; width:22px; height:22px; display:inline-grid; place-items:center; font-size:12px; }
+h3 { font-size:12px; margin:16px 0 6px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; display:flex; align-items:center; gap:8px; }
+h3 .grow { flex:1; }
 .row { display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap; }
 input[type=text], input[type=number], select { flex:1; min-width:0; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); font:inherit; }
-input[type=number] { flex:0 0 110px; }
-button { padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font:inherit; cursor:pointer; }
+input[type=number] { flex:0 0 120px; }
+button { padding:5px 10px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font:inherit; cursor:pointer; white-space:nowrap; }
 button:hover:not(:disabled) { border-color:var(--accent); }
 button:disabled { opacity:.45; cursor:default; }
-button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-.list { list-style:none; margin:0; padding:0; border:1px solid var(--line); border-radius:6px; max-height:300px; overflow:auto; }
-.list li { display:flex; align-items:center; gap:8px; padding:5px 8px; border-bottom:1px solid var(--line); }
-.list li:last-child { border-bottom:none; }
-.list li.dir { cursor:pointer; font-weight:500; }
-.list li.dir:hover, .list li.file:hover { background:var(--bg); }
-.list .size { margin-left:auto; color:var(--muted); font-size:12px; white-space:nowrap; }
-.small .list, ul.small { font-size:12px; }
-.name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; padding:7px 16px; }
+button.link { border:none; background:none; color:var(--accent); padding:2px 4px; }
+button.tiny { padding:1px 7px; font-size:12px; }
+.crumbs { display:flex; flex-wrap:wrap; gap:2px; align-items:center; font-size:13px; margin-bottom:6px; }
+.crumbs button { border:none; background:none; padding:2px 4px; color:var(--accent); }
+.crumbs span { color:var(--muted); }
+table.files { width:100%; border-collapse:collapse; font-size:13px; }
+.tablewrap { border:1px solid var(--line); border-radius:6px; max-height:46vh; overflow:auto; }
+table.files th { position:sticky; top:0; background:var(--panel); text-align:left; font-weight:600; color:var(--muted); font-size:12px; padding:5px 6px; border-bottom:1px solid var(--line); }
+table.files td { padding:4px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+table.files tr.dir td { cursor:pointer; font-weight:500; }
+table.files tr.file { cursor:pointer; user-select:none; }
+table.files tr:hover td { background:var(--bg); }
+table.files tr.sel td { background:var(--soft); }
+td.name { max-width:240px; overflow:hidden; text-overflow:ellipsis; }
+td.num { text-align:right; color:var(--muted); font-variant-numeric: tabular-nums; }
+.tag { font-size:11px; border:1px solid var(--accent); color:var(--accent); border-radius:4px; padding:0 4px; margin-left:4px; }
+.tag.ok { border-color:var(--ok); color:var(--ok); }
+.tag.new { border-color:var(--warn); color:var(--warn); }
 .muted { color:var(--muted); }
-.raw-tag { font-size:11px; color:var(--accent); border:1px solid var(--accent); border-radius:4px; padding:0 4px; }
-.tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+.card { border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.card .grow { flex:1; min-width:150px; }
+.suggest { background:var(--soft); border:1px solid var(--accent); border-radius:8px; padding:8px 10px; margin-bottom:10px; display:flex; gap:10px; align-items:center; }
+.suggest.fit { border-color:var(--ok); background:transparent; }
+.suggest .grow { flex:1; }
+.tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
 .tabs button[aria-selected=true] { background:var(--accent); border-color:var(--accent); color:#fff; }
-form .field { display:flex; gap:8px; align-items:center; margin-bottom:6px; }
-form .field label { width:170px; color:var(--muted); font-size:13px; flex:0 0 170px; }
-form .field.check label { width:auto; flex:1; color:var(--ink); }
-form .field input[type=checkbox] { width:16px; height:16px; }
-form .field input[type=text], form .field select { flex:1; }
-pre#log { background:#0e1116; color:#d6dbe4; font:12px/1.45 var(--mono); padding:10px; border-radius:6px; min-height:160px; max-height:340px; overflow:auto; white-space:pre-wrap; word-break:break-all; margin:0; }
+.tooldesc { color:var(--muted); font-size:13px; margin:4px 0 10px; }
+.field { display:grid; grid-template-columns: 170px 1fr; gap:4px 10px; align-items:center; margin-bottom:8px; }
+.field > label { color:var(--ink); font-size:13px; }
+.field .ctl { display:flex; gap:6px; align-items:center; min-width:0; }
+.field .help { grid-column: 2; color:var(--muted); font-size:12px; margin-top:-2px; }
+.field.check { grid-template-columns: 170px 1fr; }
+.field.check .ctl label { font-size:13px; }
+.field.hidden { display:none; }
+details.adv { border-top:1px dashed var(--line); margin-top:6px; padding-top:6px; }
+details.adv summary { cursor:pointer; color:var(--muted); font-size:13px; margin-bottom:8px; }
+.plan { font-size:13px; background:var(--bg); border-radius:6px; padding:7px 10px; margin:8px 0; }
+.plan.bad { color:var(--bad); }
+pre#log { background:#0e1116; color:#d6dbe4; font:12px/1.45 var(--mono); padding:10px; border-radius:6px; min-height:120px; max-height:300px; overflow:auto; white-space:pre-wrap; word-break:break-all; margin:0; }
+.hint { border-left:3px solid var(--warn); background:var(--bg); padding:6px 10px; margin:8px 0; font-size:13px; }
 .status-running { color:var(--warn); } .status-done { color:var(--ok); } .status-failed, .status-cancelled { color:var(--bad); }
 .cmd { font:11px/1.4 var(--mono); color:var(--muted); word-break:break-all; margin:4px 0 8px; }
 .err { color:var(--bad); min-height:1.2em; font-size:13px; margin:6px 0; }
-a.out { color:var(--accent); text-decoration:none; }
-a.out:hover { text-decoration:underline; }
-@media (max-width: 860px) { main { grid-template-columns: 1fr; height:auto; } section { overflow:visible; } }
+ul.plain { list-style:none; margin:0; padding:0; border:1px solid var(--line); border-radius:6px; max-height:260px; overflow:auto; font-size:13px; }
+ul.plain li { display:flex; align-items:center; gap:6px; padding:4px 8px; border-bottom:1px solid var(--line); }
+ul.plain li:last-child { border-bottom:none; }
+ul.plain li .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+ul.plain li.click { cursor:pointer; } ul.plain li.click:hover { background:var(--bg); }
+ul.plain li.active { background:var(--soft); }
+#modal { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:center; justify-content:center; padding:24px; z-index:10; }
+#modal.open { display:flex; }
+#modal .box { background:var(--panel); border-radius:10px; max-width:min(1200px, 95vw); max-height:92vh; display:flex; flex-direction:column; overflow:hidden; }
+#modal .bar { display:flex; gap:8px; align-items:center; padding:8px 12px; border-bottom:1px solid var(--line); }
+#modal .bar .grow { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
+#modal .body { overflow:auto; padding:10px; }
+#modal img { width:min(960px, 88vw); max-height:80vh; object-fit:contain; display:block; }
+#modal pre { font:12px/1.45 var(--mono); margin:0; white-space:pre-wrap; }
+#toast { position:fixed; right:16px; bottom:16px; background:var(--ink); color:var(--panel); padding:8px 14px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; }
+#toast.show { opacity:.95; }
+kbd { font:11px var(--mono); border:1px solid var(--line); border-radius:4px; padding:0 4px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; height:auto; } section { overflow:visible; } .tablewrap { max-height:none; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>S24 raw tools</h1>
+  <h1>📷 S24 raw tools</h1>
   <span id="conn">connecting…</span>
 </header>
 
 <main>
-  <section id="browse">
-    <h2>1 · Choose files</h2>
+  <!-- ======================= left: files ======================= -->
+  <section>
+    <h2><span class="step">1</span> Pick your captures</h2>
     <div class="row">
-      <button id="up" title="Parent folder">↑</button>
-      <input id="path" type="text" placeholder="Folder path (e.g. C:\Photos or /home/me/photos)">
-      <button id="go">Open</button>
+      <input id="path" type="text" placeholder="Paste a folder path and press Enter">
+      <select id="recent" title="Recent folders"><option value="">Recent…</option></select>
     </div>
-    <div id="listing" class="list"></div>
-    <div class="row" style="margin-top:6px">
-      <button id="selraw">Select all RAW here</button>
-      <button id="clearsel">Clear selection</button>
+    <div class="crumbs" id="crumbs"></div>
+    <div class="row">
+      <input id="filter" type="text" placeholder="Filter by name…">
+      <label class="muted" style="font-size:13px"><input type="checkbox" id="rawonly"> RAW only</label>
+      <button id="selraw" title="Select every RAW file shown">Select all RAW</button>
     </div>
-    <h3>Selected (<span id="selcount">0</span>)</h3>
-    <ul id="selected" class="list small"></ul>
+
+    <div id="burstbox"></div>
+
+    <div class="tablewrap"><table class="files">
+      <thead><tr><th></th><th>Name</th><th>ISO</th><th>Shutter</th><th>Size</th><th></th></tr></thead>
+      <tbody id="listing"></tbody>
+    </table></div>
+    <div class="muted" style="font-size:12px;margin-top:4px">Click a file to select it. <kbd>Shift</kbd>+click selects a range.</div>
+
+    <h3>Selected <span id="selcount" class="muted">0</span><span class="grow"></span>
+      <button class="link" id="clearsel">Clear</button></h3>
+    <ul id="selected" class="plain"></ul>
     <div class="row" style="margin-top:6px">
-      <input id="extra" type="text" placeholder="Or type a full file or folder path">
+      <input id="extra" type="text" placeholder="…or type a full file/folder path">
       <button id="addextra">Add</button>
     </div>
     <div id="browse-err" class="err"></div>
   </section>
 
+  <!-- ======================= right: tool ======================= -->
   <section>
-    <h2>2 · Run a tool</h2>
+    <h2><span class="step">2</span> Choose what to make</h2>
+    <div id="suggest"></div>
     <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="tooldesc" id="tooldesc"></div>
     <form id="form" onsubmit="return false;"></form>
-    <div class="row" style="margin-top:8px">
-      <button id="run" class="primary">Run</button>
-      <button id="cancel" disabled>Cancel</button>
+    <div class="plan" id="plan"></div>
+    <div class="row">
+      <button id="run" class="primary">▶ Run</button>
+      <button id="cancel" disabled>Stop</button>
+      <button class="link" id="reset">Reset options</button>
+      <span class="muted" style="font-size:12px;margin-left:auto"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> runs</span>
     </div>
     <div id="run-err" class="err"></div>
 
+    <h2 style="margin-top:14px"><span class="step">3</span> Results</h2>
     <h3>Jobs</h3>
-    <ul id="jobs" class="list small"></ul>
-
-    <h3>Log <span id="jobtitle" class="muted"></span></h3>
+    <ul id="jobs" class="plain"></ul>
+    <h3>Log <span id="jobtitle" class="muted" style="text-transform:none;letter-spacing:0"></span></h3>
     <div class="cmd" id="cmd"></div>
+    <div id="hints"></div>
     <pre id="log">Run a tool to see its output here.</pre>
-
-    <h3>Output files</h3>
-    <ul id="outputs" class="list small"></ul>
+    <h3>Output files <span class="grow"></span>
+      <button class="link" id="showout" disabled>Show in file list</button>
+      <button class="link" id="revealout" disabled>Open folder</button></h3>
+    <ul id="outputs" class="plain"></ul>
   </section>
 </main>
 
+<div id="modal" role="dialog" aria-modal="true">
+  <div class="box">
+    <div class="bar"><span class="grow" id="mtitle"></span><button id="mclose">Close (Esc)</button></div>
+    <div class="body" id="mbody"></div>
+  </div>
+</div>
+<div id="toast"></div>
+
 <script>
 "use strict";
-// ---------- tool definitions: the form is generated from these ----------
+// ======================= tool definitions =======================
+// t: text | path | select | number | check ; adv: under "Advanced" ; info: hidden when "info only" is on
 const TOOLS = {
-  extract: { label: "Extract mosaic", uses: "inputs", fields: [
-    { n: "out_dir", l: "Output folder", t: "text", p: "next to each input" },
-    { n: "backend", l: "Backend", t: "select", o: ["auto", "rawpy", "tifffile", "builtin"], d: "auto" },
-    { n: "crop", l: "Crop", t: "select", o: ["visible", "full", "default"], d: "visible" },
-    { n: "recursive", l: "Include sub-folders", t: "check" },
-    { n: "no_jpeg", l: "Skip embedded JPEG", t: "check" } ] },
-  inspect: { label: "Inspect file", uses: "inputs", fields: [] },
-  dng: { label: "DNG → sensorsim", uses: "inputs", fields: [
-    { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training" },
-    { n: "recursive", l: "Scan sub-folders (-r)", t: "check" },
-    { n: "out_dir", l: "Output folder", t: "text", p: "default folder" },
-    { n: "jpeg_dir", l: "JPEG folder", t: "text", p: "next to each DNG" },
-    { n: "crop", l: "Crop", t: "select", o: ["auto", "active", "default", "full"], d: "auto" },
-    { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in inputs" },
-    { n: "no_ref_array", l: "Don't store decoded JPEG in _gt.npz", t: "check" },
-    { n: "sensorsim", l: "sensorsim path", t: "text", p: "efficient-isp/sensorsim" },
-    { n: "info", l: "Only print DNG structure", t: "check" } ] },
-  hdr: { label: "HDR burst merge", uses: "inputs", fields: [
-    { n: "out_dir", l: "Output folder", t: "text", p: "hdr_out next to first file" },
-    { n: "name", l: "Output name", t: "text", p: "<reference>_hdr" },
-    { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16 },
-    { n: "sat_frac", l: "Saturation fraction", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01 },
-    { n: "sensorsim", l: "sensorsim path", t: "text", p: "efficient-isp/sensorsim" },
-    { n: "info", l: "Only print metadata table", t: "check" } ] },
-  decompand: { label: "Decompand + tone map", uses: "none", fields: [
-    { n: "meta", l: "*_meta.json path", t: "text", p: "e.g. out/photo_meta.json", req: true },
-    { n: "output_bitdepth", l: "Output bit depth", t: "number", d: 8, min: 1, max: 16 },
-    { n: "gamma", l: "Gamma", t: "number", d: 2.2, min: 0.01, max: 10, step: 0.1 },
-    { n: "black_before", l: "Black level before decompanding", t: "check" },
-    { n: "intermediates", l: "Save intermediate mosaics", t: "check" } ] },
+  hdr: { label: "HDR burst merge", desc: "Merges 2+ DNGs of one scene, shot at different exposures, into one companded HDR raw plus a sensorsim JSON.",
+    needs: { min: 2, kinds: ["dng"] }, fields: [
+    { n: "out_dir", l: "Output folder", t: "path", p: "hdr_out next to the first frame", info: 1, help: "Leave empty for an hdr_out folder beside the captures." },
+    { n: "name", l: "Output name", t: "text", p: "<reference frame>_hdr", info: 1, help: "File name stem for the .raw and .json." },
+    { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16, adv: 1, info: 1, help: "Bit depth of the stored codes. Raised automatically if the sensor needs more." },
+    { n: "sat_frac", l: "Saturation threshold", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01, adv: 1, info: 1, help: "Fraction of white level treated as clipped. Lower it if highlights show artefacts." },
+    { n: "sensorsim", l: "sensorsim path", t: "path", p: "efficient-isp/sensorsim", adv: 1, info: 1, help: "Optional. Validates the record with sensim.record." },
+    { n: "info", l: "Metadata only", t: "check", help: "Just print the burst's ISO/exposure table; write nothing." } ] },
+  dng: { label: "DNG → sensorsim", desc: "Converts each DNG (with its paired JPEG) into a sensorsim raw + capture record, for training or inference.",
+    needs: { min: 1, kinds: ["dng", "dir"] }, fields: [
+    { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training", info: 1, help: "training: raw + sidecar with phone-ISP targets + JPEG ground truth. inference: raw + capture record only." },
+    { n: "out_dir", l: "Output folder", t: "path", p: "default folder", info: 1, help: "Sub-folder layout is mirrored." },
+    { n: "recursive", l: "Include sub-folders", t: "check", help: "For selected folders: also scan inside them." },
+    { n: "crop", l: "Crop", t: "select", o: ["auto", "active", "default", "full"], d: "auto", adv: 1, info: 1, help: "auto: training uses the area the JPEG covers, inference uses the active area." },
+    { n: "jpeg_dir", l: "JPEG folder", t: "path", p: "next to each DNG", adv: 1, info: 1, help: "Where the paired JPEGs are, if not beside the DNGs." },
+    { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in the inputs", adv: 1, info: 1, help: "ISO at analog gain 1." },
+    { n: "no_ref_array", l: "Smaller ground truth", t: "check", adv: 1, info: 1, help: "Don't store the decoded JPEG in _gt.npz (keep only the _ref.jpg copy)." },
+    { n: "sensorsim", l: "sensorsim path", t: "path", p: "efficient-isp/sensorsim", adv: 1, help: "Optional. Validates records with sensim.record." },
+    { n: "info", l: "Structure only", t: "check", help: "Just print the DNG's internal structure; write nothing." } ] },
+  extract: { label: "Extract mosaic", desc: "Pulls the Bayer mosaic, embedded JPEG and metadata out of any raw format (DNG, ARW, NEF, RAF, ORF…).",
+    needs: { min: 1, kinds: ["raw", "dir"] }, fields: [
+    { n: "out_dir", l: "Output folder", t: "path", p: "next to each input", help: "Leave empty to write beside each input." },
+    { n: "crop", l: "Crop", t: "select", o: ["visible", "full", "default"], d: "visible", help: "visible: the image area. full: whole sensor incl. masked pixels." },
+    { n: "recursive", l: "Include sub-folders", t: "check", help: "For selected folders: also scan inside them." },
+    { n: "backend", l: "Decoder", t: "select", o: ["auto", "rawpy", "tifffile", "builtin"], d: "auto", adv: 1, help: "auto picks the best one installed." },
+    { n: "no_jpeg", l: "Skip embedded JPEG", t: "check", adv: 1, help: "Don't save the camera's embedded preview." } ] },
+  inspect: { label: "Inspect", desc: "Prints what's inside a raw file: size, CFA, black/white levels, compression. Writes nothing.",
+    needs: { min: 1, kinds: ["raw"] }, fields: [] },
+  decompand: { label: "Decompand + tone map", desc: "Turns a companded .raw (from HDR merge or extraction) back into linear values and an 8-bit viewable mosaic.",
+    needs: { min: 0 }, fields: [
+    { n: "meta", l: "Metadata JSON", t: "path", req: 1, p: "the .json next to the .raw", pick: "json", help: "The JSON written with the .raw. Select one on the left, or click an output's “Decompand” button." },
+    { n: "output_bitdepth", l: "Output bit depth", t: "number", d: 8, min: 1, max: 16, help: "8 for viewing; higher keeps more detail." },
+    { n: "gamma", l: "Gamma", t: "number", d: 2.2, min: 0.01, max: 10, step: 0.1, help: "2.2 ≈ sRGB look. 1 keeps it linear." },
+    { n: "black_before", l: "Black before decompand", t: "check", adv: 1, help: "Subtract black level before applying the knee points." },
+    { n: "intermediates", l: "Save intermediates", t: "check", adv: 1, help: "Also write the linear mosaics from each step." } ] },
 };
+const TOOL_ORDER = ["hdr", "dng", "extract", "inspect", "decompand"];
 
-// ---------- state ----------
-const state = { folder: "", selected: [], tool: "extract", jobId: null, pollTimer: null };
+const HINTS = [
+  [/No module named '?numpy/i, "numpy is missing. Install it with:  pip install numpy"],
+  [/No module named '?rawpy/i, "rawpy isn't installed. Run  pip install rawpy  or set Advanced → Decoder to builtin or tifffile."],
+  [/No module named '?tifffile/i, "tifffile isn't installed:  pip install tifffile"],
+  [/No module named '?(PIL|Pillow)/i, "Pillow isn't installed:  pip install pillow"],
+  [/not a TIFF\/DNG|no II\/MM header/i, "One input isn't a DNG. Deselect it, or use Extract mosaic for other raw formats."],
+  [/need at least 2 DNG/i, "HDR merge needs 2 or more DNG frames of the same scene."],
+  [/ExposureTime or ISO missing/i, "A frame has no exposure metadata, so it can't be weighted. Leave it out of the burst."],
+  [/size .* differs from|CFA pattern differs/i, "The frames don't match in size or colour pattern, so they're probably not from the same burst."],
+  [/Permission denied/i, "No permission to write there. Choose another output folder."],
+  [/No space left/i, "The disk is full."],
+  [/no JPEG|JPEG not found|paired JPEG/i, "Training mode needs the JPEG saved with each DNG. Set Advanced → JPEG folder, or switch Mode to inference."],
+];
+
+// ======================= state & persistence =======================
+const state = { folder: "", listing: null, known: {}, selected: [], tool: "hdr", values: {}, recent: [],
+  rawOnly: false, jobId: null, pollTimer: null, lastIdx: null, health: {}, lastStatus: {} };
+const STORE = "s24gui.v2";
+function load() {
+  try { Object.assign(state, JSON.parse(localStorage.getItem(STORE) || "{}")); } catch (e) {}
+  if (!TOOLS[state.tool]) state.tool = "hdr";
+}
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify({ folder: state.folder, tool: state.tool, values: state.values,
+    recent: state.recent, rawOnly: state.rawOnly, selected: state.selected })); } catch (e) {}
+}
+
+// ======================= helpers =======================
 const $ = (id) => document.getElementById(id);
-const el = (tag, props = {}, ...kids) => {
+function el(tag, props = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
     if (k === "class") e.className = v;
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+    else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of kids) e.append(c);
+  for (const c of kids) if (c !== null && c !== undefined && c !== false) e.append(c);
   return e;
-};
-const fmtSize = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
-const fmtTime = (t) => t ? new Date(t * 1000).toLocaleTimeString() : "";
-
+}
+const fmtSize = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : (n / 1048576).toFixed(1) + " MB";
+const fmtShutter = (t) => !t ? "" : t >= 1 ? t.toFixed(1) + " s" : "1/" + Math.round(1 / t);
+const fmtEv = (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v);
+const fmtClock = (t) => t ? new Date(t * 1000).toLocaleTimeString() : "";
+const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+const extOf = (p) => { const m = p.toLowerCase().match(/\.[^.\\/]+$/); return m ? m[0] : ""; };
+const RAW = new Set([".dng", ".arw", ".raf", ".orf", ".nef", ".nrw", ".cr2", ".cr3", ".rw2", ".pef", ".srw"]);
+function kindOf(p) {
+  const k = state.known[p];
+  if (k && k.dir) return "dir";
+  const x = extOf(p);
+  if (x === ".dng") return "dng";
+  if (RAW.has(x)) return "raw";
+  if (x === ".json") return "json";
+  if (!x) return "dir";
+  return "other";
+}
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 2600); }
 async function api(path, opts) {
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
 }
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-// ---------- file browser ----------
-async function openFolder(path) {
+// ======================= file browser =======================
+async function openFolder(path, quiet) {
   $("browse-err").textContent = "";
   try {
     const d = await api("/api/browse?path=" + encodeURIComponent(path || ""));
-    state.folder = d.path;
+    state.folder = d.path; state.listing = d; state.lastIdx = null;
+    for (const f of d.files) state.known[f.path] = f;
+    for (const f of d.dirs) state.known[f.path] = { dir: true, ...f };
     $("path").value = d.path;
-    const list = $("listing");
-    list.innerHTML = "";
-    if (d.parent) list.append(el("li", { class: "dir", onclick: () => openFolder(d.parent) },
-      el("span", { class: "name" }, "⬑ .. (up)")));
-    for (const dir of d.dirs) list.append(el("li", { class: "dir", onclick: () => openFolder(dir.path) },
-      el("span", { class: "name" }, "📁 " + dir.name)));
-    for (const f of d.files) {
-      const cb = el("input", { type: "checkbox", onclick: (ev) => ev.stopPropagation(),
-        onchange: (ev) => toggle(f.path, ev.target.checked) });
-      cb.checked = state.selected.includes(f.path);
-      list.append(el("li", { class: "file" }, cb,
-        el("span", { class: "name", title: f.path }, f.name),
-        f.raw ? el("span", { class: "raw-tag" }, "RAW") : null,
-        el("span", { class: "size" }, fmtSize(f.size))));
-    }
-    if (!d.dirs.length && !d.files.length) list.append(el("li", { class: "muted" }, "(empty folder)"));
-  } catch (e) { $("browse-err").textContent = e.message; }
+    rememberFolder(d.path);
+    renderCrumbs(d); renderListing(); renderBursts(); save();
+  } catch (e) { if (!quiet) $("browse-err").textContent = e.message; else if (path) openFolder(""); }
+}
+
+function rememberFolder(p) {
+  state.recent = [p, ...state.recent.filter((x) => x !== p)].slice(0, 10);
+  const s = $("recent"); s.innerHTML = "";
+  s.append(el("option", { value: "" }, "Recent…"));
+  for (const r of state.recent) s.append(el("option", { value: r }, r));
+}
+
+function renderCrumbs(d) {
+  const c = $("crumbs"); c.innerHTML = "";
+  const sep = d.sep || "/";
+  const parts = d.path.split(/[\\/]/).filter(Boolean);
+  let acc = sep === "\\" ? "" : "/";
+  if (sep !== "\\") c.append(el("button", { onclick: () => openFolder("/") }, "/"));
+  parts.forEach((p, i) => {
+    acc = sep === "\\" ? (i === 0 ? p + "\\" : acc + (acc.endsWith("\\") ? "" : "\\") + p) : acc + (acc.endsWith("/") ? "" : "/") + p;
+    const target = acc;
+    if (i > 0 || sep !== "\\") c.append(el("span", {}, "›"));
+    c.append(el("button", { onclick: () => openFolder(target) }, p));
+  });
+  c.append(el("span", {}, "  "));
+  c.append(el("button", { title: "Home folder", onclick: () => openFolder(d.home) }, "⌂ Home"));
+  for (const r of d.roots || []) c.append(el("button", { onclick: () => openFolder(r) }, r));
+}
+
+function visibleFiles() {
+  if (!state.listing) return [];
+  const q = $("filter").value.trim().toLowerCase();
+  return state.listing.files.filter((f) => (!state.rawOnly || f.raw) && (!q || f.name.toLowerCase().includes(q)));
+}
+
+function renderListing() {
+  const tb = $("listing"); tb.innerHTML = "";
+  const d = state.listing; if (!d) return;
+  const q = $("filter").value.trim().toLowerCase();
+  if (d.parent) tb.append(el("tr", { class: "dir", onclick: () => openFolder(d.parent) },
+    el("td", {}, "↰"), el("td", { colspan: 5 }, ".. up one folder")));
+  for (const dir of d.dirs) {
+    if (q && !dir.name.toLowerCase().includes(q)) continue;
+    tb.append(el("tr", { class: "dir", ondblclick: () => openFolder(dir.path), onclick: () => openFolder(dir.path) },
+      el("td", {}, "📁"), el("td", { class: "name", colspan: 4 }, dir.name),
+      el("td", {}, el("button", { class: "tiny", title: "Select the whole folder as input",
+        onclick: (ev) => { ev.stopPropagation(); toggle(dir.path, true); } }, "+ folder"))));
+  }
+  const files = visibleFiles();
+  files.forEach((f, idx) => {
+    const on = state.selected.includes(f.path);
+    const m = f.meta || {};
+    const nameCell = el("td", { class: "name", title: f.path }, f.name,
+      f.raw ? el("span", { class: "tag" }, f.ext.slice(1).toUpperCase()) : null,
+      f.jpeg ? el("span", { class: "tag ok", title: "Paired JPEG found: " + base(f.jpeg) }, "+JPG") : null,
+      f.json && f.json.decompand ? el("span", { class: "tag ok", title: "Can be decompanded" }, "meta") : null);
+    const tr = el("tr", { class: "file" + (on ? " sel" : ""), onclick: (ev) => clickFile(ev, idx, f, files) },
+      el("td", {}, el("input", { type: "checkbox", checked: on, tabindex: -1 })),
+      nameCell,
+      el("td", { class: "num" }, m.iso ? String(Math.round(m.iso)) : ""),
+      el("td", { class: "num" }, fmtShutter(m.exposure_s)),
+      el("td", { class: "num" }, fmtSize(f.size)),
+      el("td", {}, f.previewable ? el("button", { class: "tiny", title: "Preview",
+        onclick: (ev) => { ev.stopPropagation(); preview(f.path); } }, "👁") : null));
+    tb.append(tr);
+  });
+  if (!d.dirs.length && !d.files.length) tb.append(el("tr", {}, el("td", { colspan: 6, class: "muted" }, "This folder is empty.")));
+  else if (!files.length && d.files.length) tb.append(el("tr", {}, el("td", { colspan: 6, class: "muted" }, "No files match the filter.")));
+}
+
+function clickFile(ev, idx, f, files) {
+  if (ev.shiftKey && state.lastIdx !== null) {
+    const [a, b] = [Math.min(state.lastIdx, idx), Math.max(state.lastIdx, idx)];
+    for (let i = a; i <= b; i++) if (!state.selected.includes(files[i].path)) state.selected.push(files[i].path);
+    afterSelection();
+  } else {
+    toggle(f.path, !state.selected.includes(f.path));
+  }
+  state.lastIdx = idx;
+}
+
+function renderBursts() {
+  const box = $("burstbox"); box.innerHTML = "";
+  const bursts = (state.listing && state.listing.bursts) || [];
+  if (!bursts.length) return;
+  box.append(el("h3", {}, "HDR bursts found here"));
+  for (const b of bursts) {
+    const evs = b.ev.map(fmtEv).join(" / ");
+    box.append(el("div", { class: "card" },
+      el("div", { class: "grow" }, el("b", {}, b.files.length + " frames"), " · EV " + evs + " · " + fmtClock(b.time),
+        el("div", { class: "muted", style: "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, b.names.join(", "))),
+      el("button", { onclick: () => { state.selected = b.files.slice(); setTool("hdr"); afterSelection(); toast("Burst selected"); } }, "Select"),
+      el("button", { class: "primary", onclick: () => { state.selected = b.files.slice(); setTool("hdr"); afterSelection(); runTool(); } }, "Merge now")));
+  }
 }
 
 function toggle(path, on) {
   const i = state.selected.indexOf(path);
   if (on && i < 0) state.selected.push(path);
   if (!on && i >= 0) state.selected.splice(i, 1);
-  renderSelected();
+  afterSelection();
+}
+
+function afterSelection() {
+  renderSelected(); renderListing(); renderSuggest(); autofill(); renderPlan(); save();
 }
 
 function renderSelected() {
-  $("selcount").textContent = state.selected.length;
-  const ul = $("selected");
-  ul.innerHTML = "";
+  $("selcount").textContent = state.selected.length ? "(" + state.selected.length + ")" : "";
+  const ul = $("selected"); ul.innerHTML = "";
   for (const p of state.selected) {
+    const f = state.known[p] || {}; const m = f.meta || {};
+    const info = m.iso ? `ISO ${Math.round(m.iso)} · ${fmtShutter(m.exposure_s)}` : (kindOf(p) === "dir" ? "folder" : "");
     ul.append(el("li", {},
-      el("span", { class: "name", title: p }, p),
-      el("button", { style: "margin-left:auto", onclick: () => toggle(p, false) }, "✕")));
+      el("span", { class: "name", title: p }, base(p)),
+      el("span", { class: "muted", style: "font-size:12px" }, info),
+      el("button", { class: "tiny", title: "Remove", onclick: () => toggle(p, false) }, "✕")));
   }
-  if (!state.selected.length) ul.append(el("li", { class: "muted" }, "Nothing selected yet."));
-  // keep checkboxes in the listing in sync
-  document.querySelectorAll("#listing li.file").forEach((li) => {
-    const cb = li.querySelector("input");
-    const name = li.querySelector(".name").title;
-    if (cb) cb.checked = state.selected.includes(name);
-  });
+  if (!state.selected.length) ul.append(el("li", { class: "muted" }, "Nothing selected yet. Click files on the left, or use a detected burst."));
 }
 
-// ---------- tool form ----------
-function renderTabs() {
-  const tabs = $("tabs");
-  tabs.innerHTML = "";
-  for (const [key, t] of Object.entries(TOOLS)) {
-    tabs.append(el("button", { role: "tab", "aria-selected": String(key === state.tool),
-      onclick: () => { state.tool = key; renderTabs(); renderForm(); } }, t.label));
+// ======================= smart suggestion =======================
+function analyse() {
+  const sel = state.selected;
+  const kinds = sel.map(kindOf);
+  const dngs = sel.filter((p, i) => kinds[i] === "dng");
+  const jsons = sel.filter((p, i) => kinds[i] === "json");
+  const metaJson = jsons.find((p) => (state.known[p] || {}).json && state.known[p].json.decompand) || jsons[0];
+  const raws = sel.filter((p, i) => kinds[i] === "raw");
+  const dirs = sel.filter((p, i) => kinds[i] === "dir");
+  const E = dngs.map((p) => { const m = (state.known[p] || {}).meta || {}; return m.iso && m.exposure_s ? m.iso * m.exposure_s : null; });
+  const knownE = E.filter((e) => e);
+  const distinct = new Set(knownE.map((e) => e.toPrecision(6))).size;
+  return { sel, kinds, dngs, jsons, metaJson, raws, dirs, E, knownE, distinct };
+}
+
+function suggestion() {
+  const a = analyse();
+  if (!a.sel.length) return null;
+  if (a.metaJson && a.sel.length === 1) return { tool: "decompand", why: "This JSON describes a companded raw, so it can be decompanded to a viewable image." };
+  if (a.dngs.length >= 2 && a.distinct >= 2 && a.dngs.length === a.sel.length) {
+    const emax = Math.max(...a.knownE);
+    const evs = a.knownE.map((e) => fmtEv(Math.round(Math.log2(e / emax) * 10) / 10)).join(" / ");
+    return { tool: "hdr", why: `These ${a.dngs.length} DNGs have different exposures (EV ${evs}), so they look like an HDR burst.` };
   }
+  if (a.dngs.length >= 2 && a.distinct === 1) return { tool: "dng", why: "These DNGs all have the same exposure, so convert them one by one rather than merging." };
+  if (a.dngs.length && a.dngs.length + a.dirs.length === a.sel.length) return { tool: "dng", why: "DNG captures convert straight to sensorsim records." };
+  if (a.raws.length) return { tool: "extract", why: "Non-DNG raw files (" + [...new Set(a.raws.map(extOf))].join(", ") + ") go through Extract mosaic." };
+  if (a.dirs.length) return { tool: "dng", why: "Folders of DNGs convert to sensorsim records (tick “Include sub-folders” to go deeper)." };
+  return null;
+}
+
+function renderSuggest() {
+  const box = $("suggest"); box.innerHTML = "";
+  const s = suggestion();
+  if (!s) return;
+  if (s.tool === state.tool) {
+    box.append(el("div", { class: "suggest fit" }, el("span", {}, "✓"), el("span", { class: "grow" }, s.why)));
+  } else {
+    box.append(el("div", { class: "suggest" }, el("span", {}, "💡"), el("span", { class: "grow" }, s.why),
+      el("button", { onclick: () => setTool(s.tool) }, "Use " + TOOLS[s.tool].label)));
+  }
+}
+
+function autofill() {
+  const a = analyse();
+  const v = vals("decompand");
+  if (a.metaJson && !v.meta) { v.meta = a.metaJson; if (state.tool === "decompand") renderForm(); }
+}
+
+// ======================= tool form =======================
+function vals(tool) { return state.values[tool] || (state.values[tool] = {}); }
+function value(tool, f) { const v = vals(tool)[f.n]; return v === undefined ? (f.t === "check" ? false : (f.d ?? "")) : v; }
+
+function setTool(t) { state.tool = t; renderTabs(); renderForm(); renderSuggest(); renderPlan(); save(); }
+
+function renderTabs() {
+  const tabs = $("tabs"); tabs.innerHTML = "";
+  for (const key of TOOL_ORDER) tabs.append(el("button", { role: "tab", "aria-selected": String(key === state.tool),
+    onclick: () => setTool(key) }, TOOLS[key].label));
+  $("tooldesc").textContent = TOOLS[state.tool].desc;
 }
 
 function renderForm() {
-  const t = TOOLS[state.tool];
-  const form = $("form");
+  const tool = state.tool, t = TOOLS[tool], form = $("form");
   form.innerHTML = "";
-  if (t.uses === "inputs") {
-    form.append(el("div", { class: "muted", style: "margin-bottom:8px" },
-      "Inputs: the files selected on the left (" + state.selected.length + ")."));
-  }
-  if (!t.fields.length) form.append(el("div", { class: "muted" }, "No options. Uses the selected files."));
+  if (!t.fields.length) { form.append(el("div", { class: "muted" }, "No options. It runs on the selected files.")); return; }
+  const basic = el("div"), adv = el("details", { class: "adv" }, el("summary", {}, "Advanced options"));
+  const infoOn = !!value(tool, { n: "info", t: "check" });
+  let advCount = 0, advChanged = false;
   for (const f of t.fields) {
-    let input;
+    const id = "f_" + f.n;
+    const set = (v) => { vals(tool)[f.n] = v; save(); renderPlan(); if (f.n === "info") renderForm(); };
+    let ctl;
     if (f.t === "select") {
-      input = el("select", { id: "f_" + f.n }, ...f.o.map((o) => el("option", { value: o, selected: o === f.d ? "" : null }, o)));
+      ctl = el("select", { id, onchange: (e) => set(e.target.value) }, ...f.o.map((o) => el("option", { value: o, selected: o === value(tool, f) }, o)));
     } else if (f.t === "check") {
-      input = el("input", { type: "checkbox", id: "f_" + f.n });
-      form.append(el("div", { class: "field check" }, input, el("label", { for: "f_" + f.n }, f.l)));
-      continue;
+      ctl = el("label", {}, el("input", { type: "checkbox", id, checked: !!value(tool, f), onchange: (e) => set(e.target.checked) }), " " + (f.help || ""));
     } else if (f.t === "number") {
-      input = el("input", { type: "number", id: "f_" + f.n, value: f.d ?? "", min: f.min, max: f.max, step: f.step || 1 });
+      ctl = el("input", { type: "number", id, value: value(tool, f), min: f.min, max: f.max, step: f.step || 1, oninput: (e) => set(e.target.value) });
     } else {
-      input = el("input", { type: "text", id: "f_" + f.n, placeholder: f.p || "", value: "" });
+      ctl = el("input", { type: "text", id, value: value(tool, f), placeholder: f.p || "", oninput: (e) => set(e.target.value), spellcheck: "false" });
     }
-    form.append(el("div", { class: "field" }, el("label", { for: "f_" + f.n }, f.l + (f.req ? " *" : "")), input));
+    const extras = [];
+    if (f.t === "path" && f.pick !== "json") extras.push(el("button", { class: "tiny", type: "button", title: "Use the folder open on the left",
+      onclick: () => { vals(tool)[f.n] = state.folder; save(); renderForm(); renderPlan(); } }, "This folder"));
+    if (f.pick === "json") extras.push(el("button", { class: "tiny", type: "button", onclick: () => {
+      const a = analyse(); if (a.metaJson) { vals(tool)[f.n] = a.metaJson; save(); renderForm(); renderPlan(); } else toast("Select a .json file on the left first"); } }, "Use selected"));
+    if ((f.t === "text" || f.t === "path" || f.t === "number") && String(vals(tool)[f.n] ?? "") !== "" && String(vals(tool)[f.n]) !== String(f.d ?? ""))
+      extras.push(el("button", { class: "tiny", type: "button", title: "Clear", onclick: () => { delete vals(tool)[f.n]; save(); renderForm(); renderPlan(); } }, "✕"));
+    const hidden = infoOn && f.info;
+    const row = el("div", { class: "field" + (f.t === "check" ? " check" : "") + (hidden ? " hidden" : "") },
+      el("label", { for: id }, f.l + (f.req ? " *" : "")),
+      el("div", { class: "ctl" }, ctl, ...extras),
+      f.t !== "check" && f.help ? el("div", { class: "help" }, f.help) : null);
+    if (f.adv) { adv.append(row); advCount++; if (vals(tool)[f.n] !== undefined && String(vals(tool)[f.n]) !== String(f.d ?? "") && vals(tool)[f.n] !== false) advChanged = true; }
+    else basic.append(row);
   }
+  form.append(basic);
+  if (advCount && !infoOn) { if (advChanged) adv.open = true; form.append(adv); }
 }
 
 function collectParams() {
-  const t = TOOLS[state.tool];
-  const params = {};
-  for (const f of t.fields) {
-    const node = $("f_" + f.n);
-    if (!node) continue;
-    params[f.n] = f.t === "check" ? node.checked : node.value;
+  const tool = state.tool, p = {};
+  for (const f of TOOLS[tool].fields) p[f.n] = value(tool, f);
+  if (TOOLS[tool].needs.min > 0) p.inputs = state.selected.slice();
+  return p;
+}
+
+function plan() {
+  const tool = state.tool, t = TOOLS[tool], p = collectParams(), a = analyse();
+  if (tool === "decompand") {
+    if (!String(p.meta || "").trim()) return { ok: false, text: "Choose the metadata JSON to decompand." };
+    return { ok: true, text: `Decompand ${base(p.meta)} → ${p.output_bitdepth}-bit, gamma ${p.gamma}, written beside it.` };
   }
-  if (t.uses === "inputs") params.inputs = state.selected.slice();
-  return params;
+  const n = state.selected.length;
+  if (n < t.needs.min) return { ok: false, text: tool === "hdr" ? "Select 2 or more DNG frames of one burst (or click a detected burst)." : "Select at least one file or folder on the left." };
+  if (tool === "hdr") {
+    if (a.dngs.length !== n) return { ok: false, text: "HDR merge only takes DNG files. Remove the other items from the selection." };
+    if (a.knownE.length === n && a.distinct < 2) return { ok: true, warn: true, text: "⚠ All frames have the same exposure, so a merge adds no dynamic range. Run anyway?" };
+    if (p.info) return { ok: true, text: `Print the exposure table for ${n} frames.` };
+    const out = String(p.out_dir || "").trim() || "hdr_out beside " + base(state.selected[0]);
+    return { ok: true, text: `Merge ${n} frames → ${String(p.name || "").trim() || "<reference>_hdr"}.raw + .json in ${out}.` };
+  }
+  if (tool === "dng") {
+    if (a.raws.length) return { ok: false, text: "Only DNGs (or folders of them) work here. Use Extract mosaic for " + [...new Set(a.raws.map(extOf))].join(", ") + "." };
+    if (p.info) return { ok: true, text: `Print the DNG structure of ${n} item(s).` };
+    const noJpg = a.dngs.filter((x) => !(state.known[x] || {}).jpeg).length;
+    const warn = p.mode === "training" && noJpg && !String(p.jpeg_dir || "").trim()
+      ? ` ⚠ ${noJpg} DNG(s) have no paired JPEG beside them; training mode needs it.` : "";
+    return { ok: true, warn: !!warn, text: `Convert ${n} item(s) to ${p.mode} records → ${String(p.out_dir || "").trim() || "default folder"}.${warn}` };
+  }
+  if (tool === "extract") return { ok: true, text: `Extract ${n} item(s) (${p.crop} crop) → ${String(p.out_dir || "").trim() || "beside each input"}.` };
+  if (tool === "inspect") return { ok: true, text: `Inspect ${n} file(s).` };
+  return { ok: true, text: "" };
+}
+
+function renderPlan() {
+  const p = plan();
+  $("plan").textContent = p.text;
+  $("plan").className = "plan" + (!p.ok ? " bad" : "");
+  $("run").disabled = !p.ok;
 }
 
 async function runTool() {
   $("run-err").textContent = "";
-  const t = TOOLS[state.tool];
-  const params = collectParams();
-  const missing = t.fields.filter((f) => f.req && !String(params[f.n] || "").trim()).map((f) => f.l);
-  if (missing.length) { $("run-err").textContent = "Required: " + missing.join(", "); return; }
+  const p = plan();
+  if (!p.ok) { $("run-err").textContent = p.text; return; }
   try {
-    const { id } = await api("/api/run", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tool: state.tool, params }) });
-    selectJob(id);
-    refreshJobs();
+    const { id } = await post("/api/run", { tool: state.tool, params: collectParams(), summary: p.text });
+    rememberFolder(state.folder); save();
+    selectJob(id); refreshJobs();
   } catch (e) { $("run-err").textContent = e.message; }
 }
 
-// ---------- jobs ----------
+// ======================= jobs & results =======================
 async function refreshJobs() {
   try {
     const { jobs } = await api("/api/jobs");
-    const ul = $("jobs");
-    ul.innerHTML = "";
+    const ul = $("jobs"); ul.innerHTML = "";
     if (!jobs.length) ul.append(el("li", { class: "muted" }, "No jobs yet."));
-    for (const j of jobs) {
-      ul.append(el("li", { class: "dir", onclick: () => selectJob(j.id) },
-        el("span", { class: "status-" + j.status }, j.status),
-        el("span", { class: "name" }, TOOLS[j.tool] ? TOOLS[j.tool].label : j.tool),
-        el("span", { class: "size" }, fmtTime(j.started))));
+    for (const j of jobs.slice(0, 20)) {
+      const prev = state.lastStatus[j.id];
+      if (prev === "running" && j.status !== "running") notifyDone(j);
+      state.lastStatus[j.id] = j.status;
+      ul.append(el("li", { class: "click" + (j.id === state.jobId ? " active" : ""), onclick: () => selectJob(j.id) },
+        el("span", { class: "status-" + j.status }, { running: "⏳", done: "✓", failed: "✕", cancelled: "■" }[j.status] || "?"),
+        el("span", { class: "name", title: j.summary }, (TOOLS[j.tool] ? TOOLS[j.tool].label : j.tool) + (j.summary ? " · " + j.summary : "")),
+        el("span", { class: "muted", style: "font-size:12px" }, fmtClock(j.started))));
     }
   } catch (e) { /* server restarting */ }
 }
+
+function notifyDone(j) {
+  toast((TOOLS[j.tool] ? TOOLS[j.tool].label : j.tool) + (j.status === "done" ? " finished" : " " + j.status));
+  if (document.hidden) document.title = (j.status === "done" ? "✓ " : "✕ ") + "S24 raw tools";
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = "S24 raw tools"; });
 
 async function selectJob(id) {
   state.jobId = id;
   if (state.pollTimer) clearInterval(state.pollTimer);
   await pollJob();
-  state.pollTimer = setInterval(pollJob, 1000);
+  state.pollTimer = setInterval(pollJob, 800);
 }
 
 async function pollJob() {
   if (!state.jobId) return;
-  try {
-    const j = await api("/api/job?id=" + encodeURIComponent(state.jobId));
-    $("jobtitle").textContent = "· " + j.id + " · " + j.status + (j.returncode !== null && j.returncode !== undefined ? " (exit " + j.returncode + ")" : "");
-    $("cmd").textContent = "python " + j.command;
-    const log = $("log");
-    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
-    log.textContent = j.log.join("\n") || (j.status === "running" ? "starting…" : "(no output)");
-    if (atBottom) log.scrollTop = log.scrollHeight;
-    $("cancel").disabled = j.status !== "running";
-    const out = $("outputs");
-    out.innerHTML = "";
-    if (!j.outputs.length) out.append(el("li", { class: "muted" }, j.status === "running" ? "…" : "No output files found."));
-    for (const f of j.outputs) out.append(el("li", {},
-      el("span", { class: "name", title: f.path }, f.name),
-      el("span", { class: "size" }, fmtSize(f.size))));
-    if (j.status !== "running") {
-      clearInterval(state.pollTimer); state.pollTimer = null;
-      refreshJobs();
-    }
-  } catch (e) { $("run-err").textContent = e.message; }
+  let j;
+  try { j = await api("/api/job?id=" + encodeURIComponent(state.jobId)); }
+  catch (e) { return; }
+  const secs = ((j.finished || Date.now() / 1000) - j.started).toFixed(0);
+  $("jobtitle").textContent = `· ${j.status}${j.returncode != null ? " (exit " + j.returncode + ")" : ""} · ${secs}s`;
+  $("jobtitle").className = "status-" + j.status;
+  $("cmd").textContent = "python " + j.command;
+  const log = $("log");
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+  log.textContent = j.log.join("\n") || (j.status === "running" ? "starting…" : "(no output)");
+  if (atBottom) log.scrollTop = log.scrollHeight;
+  $("cancel").disabled = j.status !== "running";
+  const hints = $("hints"); hints.innerHTML = "";
+  if (j.status === "failed") {
+    const text = j.log.join("\n"); const seen = new Set();
+    for (const [re, msg] of HINTS) if (re.test(text) && !seen.has(msg)) { seen.add(msg); hints.append(el("div", { class: "hint" }, "💡 " + msg)); }
+  }
+  renderOutputs(j);
+  if (j.status !== "running") {
+    clearInterval(state.pollTimer); state.pollTimer = null;
+    refreshJobs();
+  }
 }
 
-async function cancelJob() {
-  if (!state.jobId) return;
-  await api("/api/cancel", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: state.jobId }) }).catch(() => {});
+function renderOutputs(j) {
+  const out = $("outputs"); out.innerHTML = "";
+  $("showout").disabled = $("revealout").disabled = !j.folder;
+  $("showout").onclick = () => openFolder(j.folder);
+  $("revealout").onclick = () => post("/api/reveal", { path: j.folder }).then(() => toast("Opened in your file manager")).catch((e) => toast(e.message));
+  if (!j.outputs.length) { out.append(el("li", { class: "muted" }, j.status === "running" ? "Working…" : j.folder ? "No files in the output folder." : "This run prints information only; see the log.")); return; }
+  for (const f of j.outputs) {
+    out.append(el("li", {},
+      el("span", { class: "name", title: f.path }, f.name, f.new ? el("span", { class: "tag new" }, "new") : null),
+      el("span", { class: "muted", style: "font-size:12px" }, fmtSize(f.size)),
+      f.previewable ? el("button", { class: "tiny", onclick: () => preview(f.path) }, "👁 View") : null,
+      f.json && f.json.decompand ? el("button", { class: "tiny", title: "Open in Decompand", onclick: () => {
+        state.known[f.path] = f; vals("decompand").meta = f.path; setTool("decompand"); toast("Ready to decompand " + f.name); } }, "Decompand") : null,
+      f.raw ? el("button", { class: "tiny", title: "Add to the selection", onclick: () => { state.known[f.path] = f; toggle(f.path, true); } }, "+ Select") : null));
+  }
 }
 
-// ---------- wiring ----------
+// ======================= preview modal =======================
+async function preview(path) {
+  const body = $("mbody"); body.innerHTML = "";
+  $("mtitle").textContent = base(path);
+  $("modal").classList.add("open");
+  const x = extOf(path);
+  if ([".json", ".txt", ".log", ".csv", ".md"].includes(x)) {
+    try {
+      const r = await fetch("/api/text?path=" + encodeURIComponent(path));
+      let t = await r.text();
+      if (!r.ok) { try { t = JSON.parse(t).error; } catch (e) {} throw new Error(t); }
+      if (x === ".json") { try { t = JSON.stringify(JSON.parse(t), null, 2); } catch (e) {} }
+      body.append(el("pre", {}, t));
+    } catch (e) { body.append(el("div", { class: "err" }, e.message)); }
+    return;
+  }
+  body.append(el("div", { class: "muted" }, x === ".jpg" || x === ".jpeg" || x === ".png" ? "Loading…" : "Rendering a quick preview (2×2 binned, grey-world balance, approximate colours)…"));
+  const img = new Image();
+  img.onload = () => { body.innerHTML = ""; body.append(img);
+    if (![".jpg", ".jpeg", ".png"].includes(x)) body.append(el("div", { class: "muted", style: "font-size:12px;margin-top:6px" }, "Quick look only: half resolution, auto exposure, grey-world white balance.")); };
+  img.onerror = async () => {
+    body.innerHTML = "";
+    try { const r = await fetch(img.src); const d = await r.json(); body.append(el("div", { class: "err" }, d.error || "Preview failed")); }
+    catch (e) { body.append(el("div", { class: "err" }, "Preview failed")); }
+  };
+  img.src = "/api/preview?path=" + encodeURIComponent(path) + "&t=" + Date.now();
+}
+function closeModal() { $("modal").classList.remove("open"); $("mbody").innerHTML = ""; }
+
+// ======================= wiring =======================
 function addExtra() {
   const v = $("extra").value.trim();
   if (!v) return;
-  if (!state.selected.includes(v)) state.selected.push(v);
-  $("extra").value = "";
-  renderSelected();
+  toggle(v, true); $("extra").value = "";
 }
-
-function parentOf(path) {
-  const m = path.match(/^(.*)[\\/][^\\/]*$/);
-  return m && m[1] ? m[1] : path;
-}
-
-$("go").onclick = () => openFolder($("path").value.trim());
 $("path").onkeydown = (e) => { if (e.key === "Enter") openFolder($("path").value.trim()); };
-$("up").onclick = () => { if (state.folder) openFolder(parentOf(state.folder)); };
-$("selraw").onclick = async () => {
-  try {
-    const d = await api("/api/browse?path=" + encodeURIComponent(state.folder || ""));
-    for (const f of d.files) if (f.raw && !state.selected.includes(f.path)) state.selected.push(f.path);
-    renderSelected(); openFolder(state.folder);
-  } catch (e) { $("browse-err").textContent = e.message; }
-};
-$("clearsel").onclick = () => { state.selected = []; renderSelected(); };
+$("recent").onchange = (e) => { if (e.target.value) openFolder(e.target.value); e.target.value = ""; };
+$("filter").oninput = renderListing;
+$("rawonly").onchange = (e) => { state.rawOnly = e.target.checked; save(); renderListing(); };
+$("selraw").onclick = () => { for (const f of visibleFiles()) if (f.raw && !state.selected.includes(f.path)) state.selected.push(f.path); afterSelection(); };
+$("clearsel").onclick = () => { state.selected = []; afterSelection(); };
 $("addextra").onclick = addExtra;
 $("extra").onkeydown = (e) => { if (e.key === "Enter") addExtra(); };
 $("run").onclick = runTool;
-$("cancel").onclick = cancelJob;
+$("cancel").onclick = () => state.jobId && post("/api/cancel", { id: state.jobId }).catch(() => {});
+$("reset").onclick = () => { state.values[state.tool] = {}; save(); renderForm(); renderPlan(); toast("Options reset to defaults"); };
+$("mclose").onclick = closeModal;
+$("modal").onclick = (e) => { if (e.target.id === "modal") closeModal(); };
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeModal();
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !$("run").disabled) { e.preventDefault(); runTool(); }
+});
 
 (async function init() {
-  renderTabs(); renderForm(); renderSelected();
+  load();
+  $("rawonly").checked = state.rawOnly;
+  state.recent = (state.recent || []).filter(Boolean);
+  if (state.recent.length) rememberFolder(state.recent[0]);
+  state.selected = (state.selected || []).filter(Boolean);
+  renderTabs(); renderForm(); renderSelected(); renderPlan();
   try {
-    const h = await api("/api/health");
-    $("conn").textContent = "connected · scripts: " + h.scripts;
-    const d = await api("/api/browse");
-    await openFolder(d.path);
-  } catch (e) { $("conn").textContent = "server not reachable"; }
+    state.health = await api("/api/health");
+    $("conn").textContent = `● connected · Python ${state.health.python}` + (state.health.numpy ? "" : " · install numpy for ISO/shutter and previews");
+  } catch (e) { $("conn").textContent = "✕ server not reachable: start it with  python gui/server.py"; return; }
+  await openFolder(state.folder, true);
+  renderSuggest(); renderPlan();
   refreshJobs();
-  setInterval(refreshJobs, 4000);
+  setInterval(refreshJobs, 3000);
 })();
 </script>
 </body>

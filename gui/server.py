@@ -2,11 +2,11 @@
 """
 gui/server.py - Local, OS-agnostic browser GUI for the Galaxy S24 raw tools.
 
-Standard library only (Python 3.9+). Serves gui/index.html and runs the scripts in ../scripts
-as subprocesses, one job per run, with live log output.
+Python 3.9+ standard library for the server itself. numpy (already needed by the scripts) is used,
+when installed, for DNG metadata in the file list and for raw previews.
 
-  python gui/server.py                 # http://127.0.0.1:8765
-  python gui/server.py --port 9000 --open
+  python gui/server.py --open          # starts the server and opens http://127.0.0.1:8765
+  python gui/server.py --port 9000
 
 Security: binds to 127.0.0.1 and rejects requests whose Host header is not localhost. The server
 can read and write any file your user account can, so do not expose it to a network.
@@ -14,14 +14,17 @@ can read and write any file your user account can, so do not expose it to a netw
 
 import argparse
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
 import webbrowser
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,12 +32,27 @@ from urllib.parse import parse_qs, urlparse
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
 PAGE = HERE / "index.html"
-RAW_EXTS = {".dng", ".arw", ".raf", ".orf", ".nef", ".nrw", ".cr2", ".cr3", ".rw2", ".pef", ".srw", ".raw"}
+RAW_EXTS = {".dng", ".arw", ".raf", ".orf", ".nef", ".nrw", ".cr2", ".cr3", ".rw2", ".pef", ".srw"}
+IMG_EXTS = {".jpg", ".jpeg", ".png"}
+TEXT_EXTS = {".json", ".txt", ".log", ".csv", ".md"}
 MAX_BODY = 1 << 20
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+META_CACHE = {}      # path -> (mtime, info)
+PREVIEW_CACHE = {}   # (path, mtime, side) -> png bytes
+CACHE_LOCK = threading.Lock()
+
+sys.path.insert(0, str(SCRIPTS))
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import dng_to_aiisp as d2a
+except Exception:
+    d2a = None
 
 
 class BadRequest(Exception):
@@ -81,7 +99,7 @@ def existing(paths, name, min_count=1):
 
 
 def optional_path(value):
-    value = (value or "").strip() if isinstance(value, str) else value
+    value = value.strip() if isinstance(value, str) else value
     return str(Path(str(value)).expanduser().resolve()) if value else None
 
 
@@ -104,7 +122,8 @@ def build_command(tool, params):
         return [py, str(SCRIPTS / "extract_bayer.py"), *existing(inputs, "inputs"), "--info"], None
 
     if tool == "extract":
-        argv = [py, str(SCRIPTS / "extract_bayer.py"), *existing(inputs, "inputs")]
+        files = existing(inputs, "inputs")
+        argv = [py, str(SCRIPTS / "extract_bayer.py"), *files]
         out = optional_path(params.get("out_dir"))
         if params.get("recursive"):
             argv.append("-r")
@@ -115,7 +134,7 @@ def build_command(tool, params):
         argv += ["--crop", choice(params.get("crop", "visible"), {"visible", "full", "default"}, "crop")]
         if params.get("no_jpeg"):
             argv.append("--no-jpeg")
-        return argv, out
+        return argv, out or _folder_of(files[0])
 
     if tool == "dng":
         files = existing(inputs, "inputs")
@@ -137,7 +156,7 @@ def build_command(tool, params):
             argv += ["--base-iso", str(as_float(params["base_iso"], "base ISO", 1, 1e6))]
         if params.get("no_ref_array"):
             argv.append("--no-ref-array")
-        return argv, out
+        return argv, out or _folder_of(files[0])
 
     if tool == "hdr":
         files = existing(inputs, "inputs", min_count=2)
@@ -155,7 +174,7 @@ def build_command(tool, params):
         return argv, out
 
     if tool == "decompand":
-        meta = existing([params.get("meta")], "meta JSON")[0]
+        meta = existing([params.get("meta")] if params.get("meta") else [], "metadata JSON")[0]
         argv = [py, str(SCRIPTS / "decompand.py"), "--meta", meta,
                 "--output-bitdepth", str(as_int(params.get("output_bitdepth", 8), "output bit depth", 1, 16)),
                 "--gamma", str(as_float(params.get("gamma", 2.2), "gamma", 0.01, 10))]
@@ -168,23 +187,237 @@ def build_command(tool, params):
     raise BadRequest(f"unknown tool: {tool}")
 
 
+def _folder_of(path):
+    p = Path(path)
+    return str(p if p.is_dir() else p.parent)
+
+
+# ---------------------------------------------------------------- file metadata
+def raw_meta(path):
+    """Cheap header-only metadata for a DNG (ISO, exposure, sensor). None if unavailable."""
+    if d2a is None or path.suffix.lower() != ".dng":
+        return None
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    with CACHE_LOCK:
+        hit = META_CACHE.get(str(path))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        sc = d2a.scan(path)
+        info = {"iso": _num(sc.get("iso")), "exposure_s": _num(sc.get("exposure_s")),
+                "sensor": sc.get("sensor_model"), "active_hw": list(sc.get("active_hw") or [])}
+    except Exception as ex:
+        info = {"error": f"{type(ex).__name__}: {ex}"}
+    with CACHE_LOCK:
+        META_CACHE[str(path)] = (mtime, info)
+    return info
+
+
+def _num(v):
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def json_kind(path):
+    """Classify a JSON file so the GUI can offer the right next step."""
+    try:
+        if path.stat().st_size > 4 << 20:
+            return None
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    return {"decompand": isinstance(d.get("decompand"), dict),
+            "raw_file": d.get("raw_file") if isinstance(d.get("raw_file"), str) else None}
+
+
+def file_entry(c, with_meta=True):
+    st = c.stat()
+    ext = c.suffix.lower()
+    e = {"name": c.name, "path": str(c), "size": st.st_size, "mtime": st.st_mtime, "ext": ext,
+         "raw": ext in RAW_EXTS, "previewable": ext in IMG_EXTS or ext in RAW_EXTS or ext == ".raw"
+         or ext in TEXT_EXTS}
+    if with_meta and ext == ".dng":
+        e["meta"] = raw_meta(c)
+        for jx in (".jpg", ".jpeg", ".JPG", ".JPEG"):
+            j = c.with_suffix(jx)
+            if j.exists():
+                e["jpeg"] = str(j)
+                break
+    if with_meta and ext == ".json":
+        e["json"] = json_kind(c)
+    return e
+
+
+def find_bursts(files):
+    """Group DNGs that look like one exposure-bracketed burst."""
+    dngs = [f for f in files if f["ext"] == ".dng" and f.get("meta") and f["meta"].get("exposure_s")
+            and f["meta"].get("iso")]
+    groups = {}
+    for f in dngs:  # Open Camera bracket naming: IMG_<date>_<time>_0.dng, _1, _2 ...
+        prefix = re.sub(r"[_-]\d{1,2}$", "", Path(f["name"]).stem)
+        key = (prefix, f["meta"].get("sensor"))
+        groups.setdefault(key, []).append(f)
+    found, used = [], set()
+    for (_, _), g in groups.items():
+        if len(g) >= 2:
+            found.append(g)
+            used.update(x["path"] for x in g)
+    rest = sorted((f for f in dngs if f["path"] not in used), key=lambda f: f["mtime"])
+    cur = []
+    for f in rest:  # fall back to capture-time proximity (same sensor, within 3 s)
+        if cur and (f["mtime"] - cur[-1]["mtime"] > 3 or f["meta"].get("sensor") != cur[0]["meta"].get("sensor")):
+            if len(cur) >= 2:
+                found.append(cur)
+            cur = []
+        cur.append(f)
+    if len(cur) >= 2:
+        found.append(cur)
+    bursts = []
+    for g in found:
+        E = [f["meta"]["exposure_s"] * f["meta"]["iso"] for f in g]
+        if len({round(e, 9) for e in E}) < 2 or len(g) > 9:
+            continue
+        emax = max(E)
+        evs = [round(math.log2(e / emax), 1) for e in E]
+        order = sorted(range(len(g)), key=lambda i: g[i]["name"])
+        bursts.append({"files": [g[i]["path"] for i in order], "names": [g[i]["name"] for i in order],
+                       "ev": [evs[i] for i in order], "time": min(f["mtime"] for f in g)})
+    return sorted(bursts, key=lambda b: b["time"])
+
+
+# ---------------------------------------------------------------- previews
+def png_bytes(img):
+    """Encode an HxW (gray) or HxWx3 uint8 array as PNG, standard library only."""
+    img = np.ascontiguousarray(img)
+    h, w = img.shape[:2]
+    ctype = 2 if img.ndim == 3 else 0
+    rows = img.reshape(h, -1)
+    raw = b"".join(b"\x00" + rows[y].tobytes() for y in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, ctype, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def mosaic_to_rgb(lin, cfa, max_side, sat=None):
+    """Quick look: 2x2 bin a black-subtracted Bayer mosaic to RGB, grey-world balance, gamma.
+    sat: black-subtracted level at which a sample is clipped; clipped pixels are shown white."""
+    h, w = lin.shape
+    h2, w2 = h // 2 * 2, w // 2 * 2
+    lin = lin[:h2, :w2].astype(np.float32)
+    if isinstance(cfa, (list, tuple)):  # [["R","G"],["G","B"]] or ["R","G","G","B"]
+        cfa = "".join(str(c) for row in cfa for c in (row if isinstance(row, (list, tuple)) else [row]))
+    cfa = re.sub(r"[^RGB]", "", str(cfa or "").upper())
+    if len(cfa) == 4 and set(cfa) <= set("RGB") and cfa.count("G") == 2:
+        planes = {"R": [], "G": [], "B": []}
+        for i, ch in enumerate(cfa):
+            planes[ch].append(lin[i // 2::2, i % 2::2])
+        rgb = np.stack([planes["R"][0], (planes["G"][0] + planes["G"][1]) / 2, planes["B"][0]], -1)
+        clipped = None
+        if sat:
+            clipped = np.maximum.reduce([planes["R"][0], planes["G"][0], planes["G"][1], planes["B"][0]]) >= sat
+        ok = ~clipped if clipped is not None and (~clipped).any() else np.ones(rgb.shape[:2], bool)
+        means = rgb[ok].mean(0) + 1e-6
+        rgb *= means[1] / means
+        if clipped is not None and clipped.any():
+            rgb[clipped] = rgb[ok].max() if ok.any() else rgb.max()
+    else:
+        rgb = lin
+    step = max(1, math.ceil(max(rgb.shape[:2]) / max_side))
+    rgb = rgb[::step, ::step]
+    top = float(np.percentile(rgb, 99.5)) or 1.0
+    out = np.clip(rgb / top, 0, 1) ** (1 / 2.2)
+    return (out * 255 + 0.5).astype(np.uint8)
+
+
+def sidecar_for(raw):
+    for c in (raw.with_suffix(".json"), raw.with_name(raw.stem + "_meta.json")):
+        if c.exists():
+            return c
+    for c in raw.parent.glob("*.json"):
+        k = json_kind(c)
+        if k and k.get("raw_file") == raw.name:
+            return c
+    return None
+
+
+def preview_png(path, max_side=1200):
+    if np is None:
+        raise BadRequest("install numpy to see raw previews")
+    st = path.stat()
+    key = (str(path), st.st_mtime, max_side)
+    with CACHE_LOCK:
+        if key in PREVIEW_CACHE:
+            return PREVIEW_CACHE[key]
+    ext = path.suffix.lower()
+    if ext == ".dng":
+        if d2a is None:
+            raise BadRequest("dng_to_aiisp.py could not be imported, so DNGs cannot be previewed")
+        mosaic, info = d2a.extract(path, "active")
+        black = float(np.mean(np.asarray(info.get("black_2x2", 0), dtype=np.float64)))
+        sat = 0.97 * (float(info.get("white") or mosaic.max()) - black)
+        img = mosaic_to_rgb(np.maximum(mosaic.astype(np.float32) - black, 0), info.get("cfa"), max_side, sat)
+    elif ext == ".raw":
+        side = sidecar_for(path)
+        if not side:
+            raise BadRequest("no metadata JSON with width/height found next to this .raw file")
+        m = json.loads(side.read_text(encoding="utf-8"))
+        w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+        if not w or not h:
+            raise BadRequest(f"{side.name} has no width/height")
+        n = st.st_size
+        dtype = "<u2" if n == w * h * 2 else "u1" if n == w * h else "<f4" if n == w * h * 4 else None
+        if not dtype:
+            raise BadRequest(f"file size {n} does not match {w}x{h} at 8, 16 or 32 bits")
+        a = np.fromfile(path, dtype=dtype, count=w * h).reshape(h, w).astype(np.float32)
+        dc = m.get("decompand") if isinstance(m.get("decompand"), dict) else {}
+        knees = dc.get("kneepoints") or m.get("compand_knees")
+        if knees and dtype != "u1":
+            k = np.asarray(knees, dtype=np.float64)
+            a = np.interp(a, k[:, 0], k[:, 1]).astype(np.float32)
+        black = dc.get("black_level_2x2") or m.get("black_level_2x2")
+        if dtype != "u1" and black:
+            a = np.maximum(a - float(np.mean(black)), 0)
+        img = mosaic_to_rgb(a, m.get("cfa_pattern") or m.get("cfa"), max_side)
+    else:
+        raise BadRequest("no preview for this file type")
+    data = png_bytes(img)
+    with CACHE_LOCK:
+        if len(PREVIEW_CACHE) > 64:
+            PREVIEW_CACHE.clear()
+        PREVIEW_CACHE[key] = data
+    return data
+
+
 # ---------------------------------------------------------------- jobs
-def list_outputs(folder):
+def list_outputs(folder, since=None):
     if not folder or not os.path.isdir(folder):
         return []
     out = []
     try:
-        for c in sorted(Path(folder).iterdir(), key=lambda c: c.name.lower())[:300]:
+        for c in sorted(Path(folder).iterdir(), key=lambda c: c.name.lower()):
             if c.is_file():
-                out.append({"name": c.name, "path": str(c), "size": c.stat().st_size})
+                e = file_entry(c)
+                e["new"] = bool(since and e["mtime"] >= since - 1)
+                out.append(e)
     except OSError:
         pass
-    return out
+    out.sort(key=lambda e: (not e["new"], e["name"].lower()))
+    return out[:300]
 
 
 def run_job(job):
     try:
-        proc = subprocess.Popen(job["argv"], cwd=str(SCRIPTS), stdout=subprocess.PIPE,
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+        proc = subprocess.Popen(job["argv"], cwd=str(SCRIPTS), stdout=subprocess.PIPE, env=env,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                                 encoding="utf-8", errors="replace")
         with JOBS_LOCK:
@@ -197,7 +430,7 @@ def run_job(job):
             job["returncode"] = code
             if job["status"] != "cancelled":
                 job["status"] = "done" if code == 0 else "failed"
-    except Exception as ex:  # the GUI must survive a failed launch
+    except Exception as ex:
         with JOBS_LOCK:
             job["log"].append(f"GUI error: {type(ex).__name__}: {ex}")
             job["status"] = "failed"
@@ -205,14 +438,15 @@ def run_job(job):
         with JOBS_LOCK:
             job["finished"] = time.time()
             job.pop("proc", None)
-        job["outputs"] = list_outputs(job["folder"])
+        job["outputs"] = list_outputs(job["folder"], since=job["started"])
 
 
-def start_job(tool, params):
+def start_job(tool, params, summary):
     argv, folder = build_command(tool, params)
     job_id = uuid.uuid4().hex[:10]
-    job = {"id": job_id, "tool": tool, "argv": argv, "folder": folder, "status": "running",
-           "log": [], "returncode": None, "started": time.time(), "finished": None, "outputs": []}
+    job = {"id": job_id, "tool": tool, "summary": str(summary or "")[:120], "argv": argv, "folder": folder,
+           "status": "running", "log": [], "returncode": None, "started": time.time(), "finished": None,
+           "outputs": []}
     with JOBS_LOCK:
         JOBS[job_id] = job
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
@@ -221,12 +455,11 @@ def start_job(tool, params):
 
 def public_job(job, with_log=True):
     with JOBS_LOCK:
-        d = {k: job[k] for k in ("id", "tool", "status", "returncode", "started", "finished", "folder")}
+        d = {k: job[k] for k in ("id", "tool", "summary", "status", "returncode", "started", "finished", "folder")}
         d["command"] = " ".join(f'"{a}"' if " " in a else a for a in job["argv"][1:])
-        d["log_lines"] = len(job["log"])
         if with_log:
             d["log"] = job["log"][-4000:]
-    d["outputs"] = job.get("outputs", [])
+    d["outputs"] = job.get("outputs", []) if with_log else []
     return d
 
 
@@ -244,6 +477,8 @@ def cancel_job(job_id):
 def browse(path):
     p = Path(path).expanduser() if path else Path.home()
     p = p.resolve()
+    if p.is_file():
+        p = p.parent
     if not p.is_dir():
         raise BadRequest(f"not a folder: {p}")
     dirs, files = [], []
@@ -251,28 +486,55 @@ def browse(path):
         children = sorted(p.iterdir(), key=lambda c: c.name.lower())
     except PermissionError:
         raise BadRequest(f"permission denied: {p}")
+    raw_budget = 600
     for c in children:
+        if c.name.startswith("."):
+            continue
         try:
             if c.is_dir():
                 dirs.append({"name": c.name, "path": str(c)})
             elif c.is_file():
-                files.append({"name": c.name, "path": str(c), "size": c.stat().st_size,
-                              "raw": c.suffix.lower() in RAW_EXTS})
+                with_meta = raw_budget > 0
+                if c.suffix.lower() == ".dng":
+                    raw_budget -= 1
+                files.append(file_entry(c, with_meta))
         except OSError:
             continue
-    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None,
-            "dirs": dirs, "files": files[:5000], "home": str(Path.home())}
+    files = files[:5000]
+    roots = []
+    if os.name == "nt":
+        roots = [f"{d}:\\" for d in "CDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{d}:\\")]
+    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None, "dirs": dirs,
+            "files": files, "bursts": find_bursts(files), "home": str(Path.home()), "roots": roots,
+            "sep": os.sep}
+
+
+def open_in_file_manager(path):
+    p = Path(path)
+    if not p.exists():
+        raise BadRequest(f"not found: {p}")
+    target = str(p if p.is_dir() else p.parent)
+    if sys.platform.startswith("win"):
+        os.startfile(target)  # noqa: S606 - local GUI action
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        try:
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise BadRequest("no file manager found (xdg-open is missing); the folder is " + target)
+    return target
 
 
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
-    server_version = "S24Tools/1.0"
+    server_version = "S24Tools/2.0"
 
-    def log_message(self, fmt, *args):  # keep the console quiet
+    def log_message(self, fmt, *args):
         pass
 
     def _host_ok(self):
-        host = (self.headers.get("Host") or "").split(":")[0].strip("[]")
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
         return host in ("127.0.0.1", "localhost", "::1")
 
     def _send(self, status, body, ctype):
@@ -305,24 +567,42 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self):
         url = urlparse(self.path)
-        q = parse_qs(url.query)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if url.path in ("/", "/index.html"):
             return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
         if url.path == "/api/browse":
-            return self._json(browse((q.get("path") or [""])[0]))
+            return self._json(browse(q.get("path", "")))
         if url.path == "/api/jobs":
             with JOBS_LOCK:
                 jobs = list(JOBS.values())
             return self._json({"jobs": [public_job(j, with_log=False) for j in reversed(jobs)][:100]})
         if url.path == "/api/job":
-            job_id = (q.get("id") or [""])[0]
             with JOBS_LOCK:
-                job = JOBS.get(job_id)
+                job = JOBS.get(q.get("id", ""))
             if not job:
                 return self._json({"error": "no such job"}, 404)
             return self._json(public_job(job))
+        if url.path == "/api/preview":
+            p = Path(q.get("path", "")).expanduser()
+            if not p.is_file():
+                raise BadRequest(f"not found: {p}")
+            ext = p.suffix.lower()
+            if ext in IMG_EXTS:
+                if p.stat().st_size > 64 << 20:
+                    raise BadRequest("image too large to preview")
+                return self._send(200, p.read_bytes(), "image/png" if ext == ".png" else "image/jpeg")
+            return self._send(200, preview_png(p), "image/png")
+        if url.path == "/api/text":
+            p = Path(q.get("path", "")).expanduser()
+            if not p.is_file() or p.suffix.lower() not in TEXT_EXTS:
+                raise BadRequest("only .json/.txt/.log/.csv/.md files can be viewed")
+            if p.stat().st_size > 4 << 20:
+                raise BadRequest("file too large to view")
+            return self._send(200, p.read_bytes(), "text/plain; charset=utf-8")
         if url.path == "/api/health":
-            return self._json({"ok": True, "scripts": str(SCRIPTS)})
+            return self._json({"ok": True, "scripts": str(SCRIPTS), "python": sys.version.split()[0],
+                               "numpy": np is not None, "dng_meta": d2a is not None,
+                               "platform": sys.platform})
         return self._json({"error": "not found"}, 404)
 
     def _post(self):
@@ -335,24 +615,31 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("request body is not JSON")
         url = urlparse(self.path)
         if url.path == "/api/run":
-            job_id = start_job(str(body.get("tool", "")), body.get("params") or {})
+            job_id = start_job(str(body.get("tool", "")), body.get("params") or {}, body.get("summary"))
             return self._json({"id": job_id})
         if url.path == "/api/cancel":
             return self._json({"cancelled": cancel_job(str(body.get("id", "")))})
+        if url.path == "/api/reveal":
+            return self._json({"opened": open_in_file_manager(str(body.get("path", "")))})
         return self._json({"error": "not found"}, 404)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Browser GUI for the Galaxy S24 raw tools (stdlib only).")
+    ap = argparse.ArgumentParser(description="Browser GUI for the Galaxy S24 raw tools.")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (keep 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--open", action="store_true", help="open the page in the default browser")
+    ap.add_argument("--open", action="store_true", help="also open the GUI in your default browser")
     a = ap.parse_args()
     if not PAGE.exists() or not SCRIPTS.is_dir():
         sys.exit("gui/index.html or scripts/ not found next to this server")
-    httpd = ThreadingHTTPServer((a.host, a.port), Handler)
+    try:
+        httpd = ThreadingHTTPServer((a.host, a.port), Handler)
+    except OSError as ex:
+        sys.exit(f"cannot listen on port {a.port} ({ex}). Is the GUI already running? Try --port {a.port + 1}")
     url = f"http://127.0.0.1:{a.port}/"
     print(f"S24 raw tools GUI at {url}  (Ctrl+C to stop)")
+    if np is None:
+        print("note: numpy is not installed - ISO/exposure columns and previews are off")
     if a.open:
         webbrowser.open(url)
     try:
