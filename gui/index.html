@@ -116,15 +116,20 @@ const TOOLS = {
   inspect: { label: "Inspect file", uses: "inputs", fields: [] },
   dng: { label: "DNG → sensorsim", uses: "inputs", fields: [
     { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training" },
+    { n: "recursive", l: "Scan sub-folders (-r)", t: "check" },
     { n: "out_dir", l: "Output folder", t: "text", p: "default folder" },
+    { n: "jpeg_dir", l: "JPEG folder", t: "text", p: "next to each DNG" },
     { n: "crop", l: "Crop", t: "select", o: ["auto", "active", "default", "full"], d: "auto" },
-    { n: "base_iso", l: "Base ISO (optional)", t: "text", p: "lowest ISO" },
-    { n: "sensorsim", l: "sensorsim path (optional)", t: "text" } ] },
+    { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in inputs" },
+    { n: "no_ref_array", l: "Don't store decoded JPEG in _gt.npz", t: "check" },
+    { n: "sensorsim", l: "sensorsim path", t: "text", p: "efficient-isp/sensorsim" },
+    { n: "info", l: "Only print DNG structure", t: "check" } ] },
   hdr: { label: "HDR burst merge", uses: "inputs", fields: [
     { n: "out_dir", l: "Output folder", t: "text", p: "hdr_out next to first file" },
     { n: "name", l: "Output name", t: "text", p: "<reference>_hdr" },
     { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16 },
     { n: "sat_frac", l: "Saturation fraction", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01 },
+    { n: "sensorsim", l: "sensorsim path", t: "text", p: "efficient-isp/sensorsim" },
     { n: "info", l: "Only print metadata table", t: "check" } ] },
   decompand: { label: "Decompand + tone map", uses: "none", fields: [
     { n: "meta", l: "*_meta.json path", t: "text", p: "e.g. out/photo_meta.json", req: true },

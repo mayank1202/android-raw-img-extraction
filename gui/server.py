@@ -118,16 +118,25 @@ def build_command(tool, params):
         return argv, out
 
     if tool == "dng":
-        argv = [py, str(SCRIPTS / "dng_to_aiisp.py"), *existing(inputs, "inputs"),
+        files = existing(inputs, "inputs")
+        argv = [py, str(SCRIPTS / "dng_to_aiisp.py"), *files,
                 "--mode", choice(params.get("mode", "training"), {"training", "inference"}, "mode")]
+        if params.get("recursive"):
+            argv.append("-r")
+        if optional_path(params.get("sensorsim")):
+            argv += ["--sensorsim", optional_path(params["sensorsim"])]
+        if params.get("info"):
+            return argv + ["--info"], None
         out = optional_path(params.get("out_dir"))
         if out:
             argv += ["--out-dir", out]
+        if optional_path(params.get("jpeg_dir")):
+            argv += ["--jpeg-dir", optional_path(params["jpeg_dir"])]
         argv += ["--crop", choice(params.get("crop", "auto"), {"auto", "active", "default", "full"}, "crop")]
         if str(params.get("base_iso") or "").strip():
             argv += ["--base-iso", str(as_float(params["base_iso"], "base ISO", 1, 1e6))]
-        if optional_path(params.get("sensorsim")):
-            argv += ["--sensorsim", optional_path(params["sensorsim"])]
+        if params.get("no_ref_array"):
+            argv.append("--no-ref-array")
         return argv, out
 
     if tool == "hdr":
@@ -141,6 +150,8 @@ def build_command(tool, params):
             argv += ["--name", name]
         argv += ["--compand-bits", str(as_int(params.get("compand_bits", 12), "compand bits", 8, 16)),
                  "--sat-frac", str(as_float(params.get("sat_frac", 0.97), "saturation fraction", 0.5, 1.0))]
+        if optional_path(params.get("sensorsim")):
+            argv += ["--sensorsim", optional_path(params["sensorsim"])]
         return argv, out
 
     if tool == "decompand":
