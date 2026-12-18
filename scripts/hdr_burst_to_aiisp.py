@@ -24,11 +24,13 @@ Method
   4. Weighted merge per pixel: w_i = (1 - |2 u_i - 1|) * E_i / E_ref, zero for u_i >= --sat-frac
      (saturated), x = sum(w x) / sum(w). Where no frame is usable, the shortest frame is used.
      HDR ceiling = E_ref / E_shortest (the brightest value the shortest frame can still record).
-  5. Compand into the reference frame's DN units, black included:
-         L = black + x * (white - black)
-     Codes up to the reference white are identity (linear), codes above it hold the HDR range
-     [white, L_max] compressed linearly into [white, 2^bits - 1]. Knee table is stored as
-     code:linear pairs, the same convention as decompand.py.
+  5. Compand into the reference frame's DN units, pedestal included (efficient-isp convention):
+         P = black * 2^(bits - adc_bits)        pedestal of a companded frame scales with its depth
+         L = P + x * (white - black)            black added BEFORE companding -> black_domain "lin"
+     Codes up to the reference white (P + white - black) are identity, codes above it hold the HDR
+     range compressed linearly into [.., 2^bits - 1]. Knee table: (code, linear) pairs with the
+     pedestal included, as isp_decomp's SensorSpec and decompand.py read them. Decompanding is
+     then  linear = D(code) - P  (efficient-isp: black_domain "lin"; decompand.py: its default).
 
 Limitations: no frame alignment (handheld bursts will ghost on moving content) and no per-frame
 lens-shading / noise correction. The output is one exposure's worth of DN with an extended,
@@ -170,22 +172,35 @@ def compand(merged, ref, h_ceil, compand_bits):
     """Reference-DN-units HDR radiance -> companded codes with a knee at the reference white."""
     if h_ceil <= 1.01:
         raise ValueError("the frames have no exposure difference, so there is no HDR range to merge")
-    b2 = np.asarray(ref["info"]["black_2x2"], np.float64)
+    b2 = np.asarray(ref["info"]["black_2x2"], np.float64)          # ADC black per site
     bmean = float(b2.mean())
     wref = ref["white"]
-    bits = max(compand_bits, int(wref).bit_length() + 1)
-    cmax = (1 << bits) - 1
-    lmax = wref + (h_ceil - 1.0) * (wref - bmean)          # = bmean + h_ceil * (wref - bmean)
+    adc_bits = int(wref).bit_length()
+    span = wref - bmean                                            # one exposure's signal range
+    bits = max(compand_bits, adc_bits + 1)
+    while True:
+        scale = 2.0 ** (bits - adc_bits)                          # efficient-isp: pedestal x 2^(bits-adc)
+        p2 = b2 * scale
+        pmean = float(p2.mean())
+        knee = pmean + span                                        # code of the reference white
+        cmax = (1 << bits) - 1
+        if knee < cmax - 1:
+            break
+        bits += 1
+    lmax = pmean + h_ceil * span                                   # linear value of the HDR ceiling
 
-    # code -> linear, decompand.py convention: identity to the reference white, then the HDR range
-    knees = [[0.0, 0.0], [float(wref), float(wref)], [float(cmax), float(lmax)]]
+    # (code, linear), pedestal included: identity to the reference white, then the HDR range
+    knees = [[0.0, 0.0], [float(knee), float(knee)], [float(cmax), float(lmax)]]
 
-    lin = ref["black"] + merged * (wref - ref["black"])
+    h, w = merged.shape
+    ped = black_map(p2, h, w)
+    lin = ped + merged * (wref - ref["black"])                     # black added before companding
     lin = np.minimum(lin, lmax)
-    codes = np.interp(lin, [0.0, wref, lmax], [0.0, float(wref), float(cmax)])
+    codes = np.interp(lin, [0.0, knee, lmax], [0.0, knee, float(cmax)])
     codes = np.clip(np.rint(codes), 0, cmax).astype("<u2")
-    comp = {"bits": bits, "cmax": cmax, "bmean": bmean, "b2": b2, "wref": float(wref),
-            "lmax": float(lmax), "knees": knees}
+    comp = {"bits": bits, "adc_bits": adc_bits, "cmax": cmax, "bmean": pmean, "b2": p2,
+            "adc_black_2x2": b2, "pedestal_scale": scale, "wref": float(wref), "white_code": float(knee),
+            "span": float(span), "lmax": float(lmax), "knees": knees}
     return codes, comp
 
 
@@ -203,6 +218,10 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
 
     hdr = {
         "method": HDR_METHOD,
+        "pedestal": {"adc_black_2x2": np.asarray(comp["adc_black_2x2"]).tolist(),
+                     "scale": comp["pedestal_scale"], "black_level_2x2": np.asarray(comp["b2"]).tolist(),
+                     "note": "pedestal = ADC black x 2^(bits - adc_bits), added before companding"},
+        "linear_white_dn": comp["lmax"] - comp["bmean"],
         "reference_frame": ref["path"].name,
         "hdr_ceiling_x_reference": round(float(h_ceil), 4),
         "saturation_fraction": sat_frac,
@@ -220,10 +239,10 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
 
     rec["mode"] = {
         "hdr": "burst", "output": "companded", "bits": comp["bits"],
-        "adc_bits": int(comp["wref"]).bit_length(),
+        "adc_bits": comp["adc_bits"],
         "linear_bits": int(np.ceil(np.log2(comp["lmax"] + 1))),
-        "black_level": comp["bmean"], "black_domain": "code",
-        "white_level": comp["wref"], "compand_knees": comp["knees"],
+        "black_level": comp["bmean"], "black_domain": "lin",
+        "white_level": comp["white_code"], "compand_knees": comp["knees"],
     }
     rec["exposure"] = {"time_s": ref["t"], "analog_gain": ref["iso"] / base_iso, "digital_gain": 1.0}
     rec["extensions"]["hdr_burst"] = hdr
@@ -237,6 +256,13 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
         "raw_file": raw_name,
         "hdr": "burst",
         "output": "companded",
+        "bits": comp["bits"],
+        "companded_bits": comp["bits"],
+        "adc_bits": comp["adc_bits"],
+        "black_level": comp["bmean"],
+        "black_domain": "lin",
+        "white_level": comp["white_code"],
+        "hdr_white_linear": comp["lmax"] - comp["bmean"],
         "linear_bits": rec["mode"]["linear_bits"],
         "compand_knees": comp["knees"],
         "black_level_2x2": comp["b2"].tolist(),
@@ -332,8 +358,11 @@ def main():
     print(f"reference: {ref['path'].name} (longest exposure); HDR ceiling {h_ceil:.2f}x reference")
     print(f"  {mstats['pixels_at_hdr_ceiling']} px at ceiling, {mstats['pixels_without_usable_frame']} px "
           f"without a usable frame")
-    print(f"wrote {raw_path}  ({w}x{h}, {comp['bits']}-bit companded, black {comp['bmean']:g}, "
-          f"white {comp['wref']:g}, knees {comp['knees']})")
+    print(f"wrote {raw_path}  ({w}x{h}, {comp['bits']}-bit companded, pedestal {comp['bmean']:g} "
+          f"(ADC black x{comp['pedestal_scale']:g}, black_domain lin), reference white code {comp['white_code']:g}, "
+          f"knees {comp['knees']})")
+    print(f"  linear white after black: {comp['lmax'] - comp['bmean']:.0f} DN = {h_ceil:.2f}x one exposure's "
+          f"{comp['span']:.0f} DN. The ISP calibration's white_linear must be at least this, or highlights clip.")
     print(f"wrote {json_path}")
 
 
