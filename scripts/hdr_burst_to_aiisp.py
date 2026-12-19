@@ -21,20 +21,31 @@ Outputs (in --out-dir):
                ghost check (red where frames disagree after exposure scaling)
 
 Artifact check: on blocks of the frame, every frame that is well exposed there (5% .. --sat-frac of
-its range) is scaled to reference units and compared with the merged value. Motion between frames,
-misalignment or a bad seam shows up as a relative difference above --ghost-threshold (default 10%);
-block averaging keeps sensor noise below that. Verdict "clean" when at most 0.5% of the compared
-blocks are flagged.
+its range) AND used by the merge there is scaled to reference units and compared with the merged
+value. Residual motion, misalignment or a bad seam shows up as a relative difference above
+--ghost-threshold (default 10%); block averaging keeps sensor noise below that. Verdict "clean" when
+at most 0.5% of the compared blocks are flagged. Areas where deghosting dropped a frame are
+reported separately (yellow in the thumbnail).
 
 Method
   1. Metadata per frame: ExposureTime t_i, ISO_i, black level 2x2, white level, CFA, sensor model.
   2. Relative exposure E_i = t_i * ISO_i. Reference = longest exposure (cleanest shadows).
   3. Radiance in reference units:  u_i = (code - black) / (white - black)   (per frame, 0..1)
                                    x_i = u_i * E_ref / E_i                 (x = 1 at ref white)
-  4. Weighted merge per pixel: w_i = (1 - |2 u_i - 1|) * E_i / E_ref, zero for u_i >= --sat-frac
-     (saturated), x = sum(w x) / sum(w). Where no frame is usable, the shortest frame is used.
-     HDR ceiling = E_ref / E_shortest (the brightest value the shortest frame can still record).
-  5. Compand into the reference frame's DN units, pedestal included (efficient-isp convention):
+  4. Alignment (skip with --no-align): frames are registered in a chain toward the anchor frame (the
+     one with the most well-exposed pixels), each to its already-aligned neighbour in exposure, so
+     every pair shares a usable radiance range. Phase correlation on a 2x2-binned log image clipped
+     to that common range, with sub-pixel peak refinement; each CFA colour plane is then resampled
+     (bilinear) by the shift, so any shift keeps the Bayer phase. Translation only. Pixels shifted
+     in from outside get no weight.
+  5. Deghosting (skip with --no-deghost): on blocks, each frame is compared with the block's
+     reference: the anchor where it is well exposed, otherwise the usable frame nearest to it in
+     exposure. A frame that differs by more than --ghost-threshold is dropped there (dropped area
+     grown by one block and feathered), so moving content comes from one frame only.
+  6. Weighted merge per pixel: w_i = (1 - |2 u_i - 1|) * E_i / E_ref, zero for u_i >= --sat-frac
+     (saturated), x = sum(w x) / sum(w). Where deghosting left no frame, the plain merge is used;
+     where no frame is usable at all, the shortest frame. HDR ceiling = E_ref / E_shortest.
+  7. Compand into the reference frame's DN units, pedestal included (efficient-isp convention):
          P = black * 2^(bits - adc_bits)        pedestal of a companded frame scales with its depth
          L = P + x * (white - black)            black added BEFORE companding -> black_domain "lin"
      Codes up to the reference white (P + white - black) are identity, codes above it hold the HDR
@@ -42,8 +53,9 @@ Method
      pedestal included, as isp_decomp's SensorSpec and decompand.py read them. Decompanding is
      then  linear = D(code) - P  (efficient-isp: black_domain "lin"; decompand.py: its default).
 
-Limitations: no frame alignment (handheld bursts will ghost on moving content) and no per-frame
-lens-shading / noise correction. The output is one exposure's worth of DN with an extended,
+Limitations: alignment is a single global translation (no rotation, no parallax), deghosted areas
+keep the noise of the one frame they come from, and there is no per-frame lens-shading / noise
+correction. The output is one exposure's worth of DN with an extended,
 companded highlight range; exposure.time_s is the reference (longest) frame's exposure.
 """
 
@@ -148,8 +160,203 @@ def check_group(frames):
             raise ValueError(f"{f['path'].name}: crop window differs from {ref['path'].name}")
 
 
-def merge(frames, sat_frac):
-    """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats)."""
+GHOST_LO = 0.05                     # a frame counts as well exposed above 5% of its range
+
+
+def _u(f):
+    span = np.maximum(f["white"] - f["black"], 1.0).astype(np.float32)
+    return np.clip((f["mosaic"] - f["black"]) / span, 0.0, 1.0)
+
+
+def _well(u, f, sat_frac):
+    """Well-exposed and covered (inside the frame after alignment)."""
+    return (u > GHOST_LO) & (u < sat_frac) & f.get("cover", True)
+
+
+def pick_anchor(frames, sat_frac):
+    """Frame with the most well-exposed pixels: the geometry and deghosting reference."""
+    counts = [int(_well(_u(f), f, sat_frac)[::4, ::4].sum()) for f in frames]
+    return int(np.argmax(counts))
+
+
+def _proxy(f, e_ref, lo, hi):
+    """2x2-binned radiance (reference units), clipped to [lo, hi] and log-compressed, for registration."""
+    u = _u(f)
+    h, w = u.shape[0] // 2 * 2, u.shape[1] // 2 * 2
+    b = u[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+    x = np.clip(b * (e_ref / f["E"]), lo, hi)
+    return np.log(x).astype(np.float32)
+
+
+def _subpixel(rm, r0, rp):
+    """Sub-pixel offset of a phase-correlation peak (Foroosh et al. 2002): the peak is a sampled
+    sinc, so the larger neighbour r1 gives d = r1 / (r1 +- r0), the root that lies in [0, 1)."""
+    s, r1 = (1.0, rp) if rp >= rm else (-1.0, rm)
+    if r0 <= 0 or r1 <= 0:
+        return 0.0
+    for d in (r1 / (r1 + r0), r1 / (r1 - r0) if r1 != r0 else 2.0):
+        if 0.0 <= d < 1.0:
+            return s * float(d)
+    return 0.0
+
+
+def estimate_shift(f, anchor, e_ref, sat_frac, max_frac=0.1):
+    """Shift (dy, dx) in pixels such that f[y + dy, x + dx] ~ anchor[y, x] (sub-pixel); plus the
+    correlation peak and a note."""
+    k = [e_ref / g["E"] for g in (f, anchor)]
+    lo, hi = max(GHOST_LO * k[0], GHOST_LO * k[1]), min(sat_frac * k[0], sat_frac * k[1])
+    if not hi > lo * 1.5:
+        return (0.0, 0.0), 0.0, "no common exposure range"
+    a, b = _proxy(anchor, e_ref, lo, hi), _proxy(f, e_ref, lo, hi)
+    win = np.outer(np.hanning(a.shape[0]), np.hanning(a.shape[1])).astype(np.float32)
+    fa, fb = np.fft.rfft2((a - a.mean()) * win), np.fft.rfft2((b - b.mean()) * win)
+    cross = fb * np.conj(fa)
+    r = np.fft.irfft2(cross / np.maximum(np.abs(cross), 1e-12), s=a.shape)
+    iy, ix = np.unravel_index(int(np.argmax(r)), r.shape)
+    ny, nx = r.shape
+    peak = float(r[iy, ix])
+    fy = _subpixel(r[(iy - 1) % ny, ix], r[iy, ix], r[(iy + 1) % ny, ix])
+    fx = _subpixel(r[iy, (ix - 1) % nx], r[iy, ix], r[iy, (ix + 1) % nx])
+    dy = (iy - ny if iy > ny // 2 else iy) + fy
+    dx = (ix - nx if ix > nx // 2 else ix) + fx
+    if abs(dy) > max_frac * ny or abs(dx) > max_frac * nx:
+        return (0.0, 0.0), peak, f"shift {2 * dy:.1f},{2 * dx:.1f} px rejected (over {int(max_frac * 100)}% of the frame)"
+    return (2.0 * dy, 2.0 * dx), peak, "ok"
+
+
+def _shift(a, dy, dx, fill):
+    """out[y, x] = a[y + dy, x + dx] for integer dy, dx; outside -> fill."""
+    out = np.full_like(a, fill)
+    h, w = a.shape
+    if abs(dy) >= h or abs(dx) >= w:
+        return out
+    ys, yd = (slice(dy, h), slice(0, h - dy)) if dy >= 0 else (slice(0, h + dy), slice(-dy, h))
+    xs, xd = (slice(dx, w), slice(0, w - dx)) if dx >= 0 else (slice(0, w + dx), slice(-dx, w))
+    out[yd, xd] = a[ys, xs]
+    return out
+
+
+def _shift_bilinear(p, dy, dx):
+    """out[y, x] = p[y + dy, x + dx] (fractional); returns (values, covered mask)."""
+    iy, ix = int(np.floor(dy)), int(np.floor(dx))
+    fy, fx = np.float32(dy - iy), np.float32(dx - ix)
+    out = np.zeros_like(p)
+    cov = np.ones(p.shape, bool)
+    ones = np.ones(p.shape, bool)
+    for oy, wy in ((0, 1 - fy), (1, fy)):
+        for ox, wx in ((0, 1 - fx), (1, fx)):
+            wgt = wy * wx
+            if wgt <= 1e-6:
+                continue
+            out += wgt * _shift(p, iy + oy, ix + ox, np.float32(0))
+            cov &= _shift(ones, iy + oy, ix + ox, False)
+    return out, cov
+
+
+def shift_frame(f, dy, dx):
+    """Resample each CFA colour plane by (dy, dx) pixels; keeps the Bayer phase for any shift."""
+    m = f["mosaic"]
+    out = np.zeros_like(m)
+    cov = np.zeros(m.shape, bool)
+    for y0 in (0, 1):
+        for x0 in (0, 1):
+            v, c = _shift_bilinear(np.ascontiguousarray(m[y0::2, x0::2]), dy / 2.0, dx / 2.0)
+            out[y0::2, x0::2] = v
+            cov[y0::2, x0::2] = c
+    f["mosaic"] = out
+    f["cover"] = cov & f.get("cover", True)
+
+
+def align(frames, anchor_idx, e_ref, sat_frac):
+    """Chain registration toward the anchor (frames sorted by exposure): each frame to its aligned
+    neighbour on the anchor side. Shifts are reported relative to the anchor."""
+    report = {anchor_idx: {"file": frames[anchor_idx]["path"].name, "shift_yx_px": [0.0, 0.0], "anchor": True}}
+    order = list(range(anchor_idx - 1, -1, -1)) + list(range(anchor_idx + 1, len(frames)))
+    for k in order:
+        nb = k + 1 if k < anchor_idx else k - 1                     # neighbour toward the anchor, aligned
+        f = frames[k]
+        target = frames[nb]
+        (dy, dx), peak, note = estimate_shift(f, target, e_ref, sat_frac)
+        if note != "ok" and nb != anchor_idx:                       # fall back to the anchor itself
+            target = frames[anchor_idx]
+            (dy, dx), peak, note2 = estimate_shift(f, target, e_ref, sat_frac)
+            note = note2 if note2 == "ok" else note
+        if abs(dy) > 0.05 or abs(dx) > 0.05:
+            shift_frame(f, dy, dx)
+        report[k] = {"file": f["path"].name, "shift_yx_px": [round(dy, 2), round(dx, 2)],
+                     "registered_to": frames[nb]["path"].name, "correlation_peak": round(peak, 4), "note": note}
+    return [report[k] for k in range(len(frames))]
+
+
+def _bsum(a, b):
+    h, w = a.shape[0] // b * b, a.shape[1] // b * b
+    return a[:h, :w].reshape(h // b, b, w // b, b).sum(axis=(1, 3), dtype=np.float64)
+
+
+def _upsample(m, b, shape):
+    """Bilinear block map (block centres at b/2 + i*b) -> per-pixel map of `shape`."""
+    h, w = shape
+
+    def axis(n, nb):
+        c = np.clip((np.arange(n) + 0.5) / b - 0.5, 0, nb - 1)
+        i0 = np.minimum(np.floor(c).astype(int), nb - 1)
+        i1 = np.minimum(i0 + 1, nb - 1)
+        return i0, i1, (c - i0).astype(np.float32)
+    y0, y1, ty = axis(h, m.shape[0])
+    x0, x1, tx = axis(w, m.shape[1])
+    m = m.astype(np.float32)
+    a = m[y0] * (1 - ty)[:, None] + m[y1] * ty[:, None]
+    return a[:, x0] * (1 - tx) + a[:, x1] * tx
+
+
+def _box3(m):
+    p = np.pad(m, 1, mode="edge")
+    return sum(p[i:i + m.shape[0], j:j + m.shape[1]] for i in range(3) for j in range(3)) / 9.0
+
+
+def _erode3(m):
+    p = np.pad(m, 1, mode="edge")
+    return np.min([p[i:i + m.shape[0], j:j + m.shape[1]] for i in range(3) for j in range(3)], axis=0)
+
+
+def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
+    """Per-pixel keep maps in [0, 1] for each frame, plus block-level stats."""
+    n = len(frames)
+    us = [_u(f) for f in frames]
+    valid = [_well(u, f, sat_frac).astype(np.float32) for u, f in zip(us, frames)]
+    xs = [u * np.float32(e_ref / f["E"]) for u, f in zip(us, frames)]
+    vf = np.stack([_bsum(v, b) / (b * b) for v in valid])                  # (n, Hb, Wb)
+    logE = np.log2([f["E"] for f in frames])
+    dist = np.abs(logE - logE[anchor_idx])
+    cand = np.where(vf >= 0.5, dist[:, None, None], np.inf)
+    ref = np.where(np.isfinite(cand.min(0)), cand.argmin(0), -1)           # per-block reference frame
+    keep = np.ones_like(vf)
+    for i in range(n):
+        for r in range(n):
+            if r == i or not (ref == r).any():
+                continue
+            both = valid[i] * valid[r]
+            c = _bsum(both, b)
+            si, sr = _bsum(both * xs[i], b), _bsum(both * xs[r], b)
+            d = np.abs(si - sr) / np.maximum(sr, 1e-12)
+            bad = (ref == r) & (c >= 0.25 * b * b) & (d > tol)
+            keep[i][bad] = 0.0
+    is_ref = np.stack([ref == i for i in range(n)])
+    keep = np.stack([np.where(is_ref[i], 1.0, _erode3(keep[i])) for i in range(n)])   # grow drops one block
+    shape = frames[0]["mosaic"].shape
+    maps = [_upsample(np.where(is_ref[i], 1.0, _box3(keep[i])), b, shape) for i in range(n)]
+    dropped = (keep < 0.5) & (vf >= 0.25)
+    stats = {"block_px": b, "threshold": tol, "anchor": frames[anchor_idx]["path"].name,
+             "blocks_with_a_frame_dropped": int(dropped.any(0).sum()),
+             "dropped_fraction": round(float(dropped.any(0).mean()), 6),
+             "per_frame_dropped_fraction": {frames[i]["path"].name: round(float(dropped[i].mean()), 6)
+                                            for i in range(n)}}
+    return maps, dropped.any(0), stats
+
+
+def merge(frames, sat_frac, keep=None):
+    """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats, dominant frame
+    index per pixel, mask of pixels without any usable frame). keep: per-frame per-pixel weights (deghost)."""
     ref = max(frames, key=lambda f: f["E"])
     short = min(frames, key=lambda f: f["E"])
     e_ref = ref["E"]
@@ -157,15 +364,19 @@ def merge(frames, sat_frac):
 
     num = np.zeros_like(ref["mosaic"], dtype=np.float32)
     den = np.zeros_like(num)
+    num0, den0 = np.zeros_like(num), np.zeros_like(num)              # plain merge, fallback
     best = np.zeros_like(num)
     dom = np.full(num.shape, frames.index(short), np.uint8)       # frame with the largest weight
     x_short = None
     for k, f in enumerate(frames):
-        span = np.maximum(f["white"] - f["black"], 1.0).astype(np.float32)
-        u = np.clip((f["mosaic"] - f["black"]) / span, 0.0, 1.0)
+        u = _u(f)
         x = u * np.float32(e_ref / f["E"])
         hat = np.where(u < sat_frac, 1.0 - np.abs(2.0 * u - 1.0), 0.0).astype(np.float32)
-        wt = hat * np.float32(f["E"] / e_ref)
+        wt = hat * np.float32(f["E"] / e_ref) * f.get("cover", True)
+        num0 += wt * x
+        den0 += wt
+        if keep is not None:
+            wt = wt * keep[k]
         num += wt * x
         den += wt
         better = wt > best
@@ -174,26 +385,23 @@ def merge(frames, sat_frac):
         if f is short:
             x_short = x
 
-    merged = np.where(den > 0, num / np.maximum(den, 1e-12), x_short)
+    merged = np.where(den > 1e-6, num / np.maximum(den, 1e-12),
+                      np.where(den0 > 0, num0 / np.maximum(den0, 1e-12), x_short))
     merged = np.clip(merged, 0.0, h_ceil).astype(np.float32)
     stats = {
-        "pixels_without_usable_frame": int((den <= 0).sum()),
+        "pixels_without_usable_frame": int((den0 <= 0).sum()),
         "pixels_at_hdr_ceiling": int((merged >= h_ceil - 1e-6).sum()),
     }
-    return merged, ref, h_ceil, stats, dom, den <= 0
+    if keep is not None:
+        stats["pixels_deghost_fell_back_to_plain_merge"] = int(((den <= 1e-6) & (den0 > 0)).sum())
+    return merged, ref, h_ceil, stats, dom, den0 <= 0
 
 
 # ----------------------------------------------------------------------------------------
 # Artifact check + thumbnail
 # ----------------------------------------------------------------------------------------
-GHOST_LO = 0.05                     # a frame counts as well exposed above 5% of its range
 CLEAN_FRACTION = 0.005              # verdict "clean" when <= 0.5% of the compared blocks are flagged
 PALETTE = [(70, 130, 255), (60, 200, 110), (255, 165, 40), (220, 80, 220), (240, 70, 70), (40, 210, 210)]
-
-
-def _bsum(a, b):
-    h, w = a.shape[0] // b * b, a.shape[1] // b * b
-    return a[:h, :w].reshape(h // b, b, w // b, b).sum(axis=(1, 3), dtype=np.float64)
 
 
 MIN_CHECK_BLOCK = 8                 # >= 64 samples per block: averages sensor noise well below 10%
@@ -204,17 +412,20 @@ def block_size(w, target=640):
     return max(2, 2 * int(np.ceil(w / (2.0 * target))))
 
 
-def artifact_check(frames, merged, ref, sat_frac, threshold, b):
+def artifact_check(frames, merged, ref, sat_frac, threshold, b, keep=None):
     """Per b x b block: max over frames of |mean(x_i) - mean(merged)| / mean(merged), using only the
-    pixels where frame i is well exposed. Returns (stats, disagreement map, blocks compared mask)."""
+    pixels where frame i is well exposed and used by the merge (keep >= 0.5).
+    Returns (stats, disagreement map, blocks compared mask)."""
     e_ref = ref["E"]
     dis = None
     n_valid = None
-    for f in frames:
-        span = np.maximum(f["white"] - f["black"], 1.0)
-        u = np.clip((f["mosaic"] - f["black"]) / span, 0.0, 1.0)
+    for k, f in enumerate(frames):
+        u = _u(f)
         x = u * np.float32(e_ref / f["E"])
-        valid = ((u > GHOST_LO) & (u < sat_frac)).astype(np.float32)
+        valid = _well(u, f, sat_frac)
+        if keep is not None:
+            valid = valid & (keep[k] >= 0.5)
+        valid = valid.astype(np.float32)
         cnt = _bsum(valid, b)
         xs, ms = _bsum(valid * x, b), _bsum(valid * merged, b)
         ok = (cnt >= 0.5 * b * b) & (ms > 0)
@@ -226,9 +437,9 @@ def artifact_check(frames, merged, ref, sat_frac, threshold, b):
     n = int(compared.sum())
     frac = float(flagged.sum()) / n if n else 0.0
     stats = {
-        "method": f"{b}x{b}-pixel blocks; frames well exposed there ({GHOST_LO:g} < u < {sat_frac:g}) scaled to "
-                  "reference units and compared with the merge; flagged when the relative difference exceeds "
-                  "the threshold",
+        "method": f"{b}x{b}-pixel blocks; frames well exposed ({GHOST_LO:g} < u < {sat_frac:g}) and used by the "
+                  "merge there, scaled to reference units and compared with the merge; flagged when the "
+                  "relative difference exceeds the threshold",
         "block_px": b, "threshold": threshold,
         "blocks_compared": n, "blocks_flagged": int(flagged.sum()), "flagged_fraction": round(frac, 6),
         "max_disagreement": round(float(dis[compared].max()), 4) if n else None,
@@ -262,7 +473,8 @@ def _wb_gains(ref, rgb_lin):
     return m[1] / m, "grey world"
 
 
-def make_thumbnail(path, frames, merged, ref, h_ceil, dom, no_frame, check, dis, compared, b, title):
+def make_thumbnail(path, frames, merged, ref, h_ceil, dom, no_frame, check, dis, compared, b, title,
+                   dropped=None, dropped_b=None):
     """Write the 2 x 2 contact sheet as JPEG. Returns the path, or None without Pillow."""
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -270,9 +482,7 @@ def make_thumbnail(path, frames, merged, ref, h_ceil, dom, no_frame, check, dis,
         print("  thumbnail skipped: install Pillow (pip install pillow) to get <name>_thumb.jpg")
         return None
     cfa = [[str(c)[0].upper() for c in row] for row in ref["info"]["cfa"]]
-    span = np.maximum(ref["white"] - ref["black"], 1.0)
-    u_ref = np.clip((ref["mosaic"] - ref["black"]) / span, 0.0, 1.0)
-    ref_rgb = _planes(u_ref, cfa, b)
+    ref_rgb = _planes(_u(ref), cfa, b)
     hdr_rgb = _planes(merged, cfa, b)
     gains, wb_src = _wb_gains(ref, hdr_rgb)
 
@@ -304,6 +514,11 @@ def make_thumbnail(path, frames, merged, ref, h_ceil, dom, no_frame, check, dis,
     compared = np.pad(compared, ((0, max(0, gh - compared.shape[0])), (0, max(0, gw - compared.shape[1]))),
                       mode="edge")[:gh, :gw]
     pd = np.repeat((grey * 0.55 * 255)[..., None], 3, -1)
+    if dropped is not None:                                     # yellow: deghosting dropped a frame here
+        rr = dropped_b // b
+        dg = np.repeat(np.repeat(dropped, rr, 0), rr, 1) if rr > 1 else dropped
+        dg = np.pad(dg, ((0, max(0, gh - dg.shape[0])), (0, max(0, gw - dg.shape[1]))), mode="edge")[:gh, :gw]
+        pd[dg] = pd[dg] * 0.45 + np.array([255, 210, 40]) * 0.55
     alpha = np.clip((dis - th) / (2 * th), 0, 1) * compared + (compared & (dis > th)) * 0.35
     alpha = np.clip(alpha, 0, 1)[..., None]
     pd = pd * (1 - alpha) + np.array([255, 40, 40]) * alpha
@@ -326,13 +541,15 @@ def make_thumbnail(path, frames, merged, ref, h_ceil, dom, no_frame, check, dis,
     v = check["verdict"]
     vcol = (90, 220, 120) if v == "clean" else (255, 190, 60)
     dr.text((pad, 6), title, fill=(230, 232, 236), font=font)
+    extra = f"; motion removed in {100 * dropped.mean():.1f}% of the frame" if dropped is not None else ""
     dr.text((pad, 25), f"Ghost check: {v}  ({100 * check['flagged_fraction']:.2f}% of {check['blocks_compared']} "
-                       f"compared blocks differ by more than {100 * th:g}%)", fill=vcol, font=small)
+                       f"compared blocks differ by more than {100 * th:g}%{extra})", fill=vcol, font=small)
     evs = [np.log2(f["E"] / ref["E"]) for f in frames]
     panels = [(pa, "Longest frame alone (highlights clip)"),
               (pb, f"HDR merge, tone-mapped ({wb_src} WB, camera RGB)"),
               (pc, "Frame used:"),
-              (pd, "Ghost check: red = frames disagree")]
+              (pd, "Ghost check: red = frames disagree" + (", yellow = motion removed" if dropped is not None
+                                                            and dropped.any() else ""))]
     for i, (img, cap) in enumerate(panels):
         x0 = pad + (i % 2) * (pw * scale + pad)
         y0 = head_h + pad + (i // 2) * (ph * scale + cap_h + pad)
@@ -519,6 +736,9 @@ def main():
     ap.add_argument("--ghost-threshold", type=float, default=0.10,
                     help="relative difference between frames that counts as ghosting (default 0.10)")
     ap.add_argument("--no-thumbnail", action="store_true", help="do not write <name>_thumb.jpg")
+    ap.add_argument("--no-align", action="store_true", help="do not register the frames to each other")
+    ap.add_argument("--no-deghost", action="store_true",
+                    help="blend every usable frame everywhere (no motion rejection)")
     ap.add_argument("--sensorsim", help="path to efficient-isp/sensorsim, to validate with sensim.record")
     ap.add_argument("--info", action="store_true", help="print the burst's metadata table and exit")
     a = ap.parse_args()
@@ -540,21 +760,39 @@ def main():
     for f in frames:
         print(f"  {f['path'].name}: t={f['t']:.6g}s ISO={f['iso']:g} white={f['white']:g}")
 
-    merged, ref, h_ceil, mstats, dom, no_frame = merge(frames, a.sat_frac)
+    e_ref = max(f["E"] for f in frames)
+    anchor = pick_anchor(frames, a.sat_frac)
+    b = block_size(frames[0]["mosaic"].shape[1])                # thumbnail grid
+    bc = b * int(np.ceil(MIN_CHECK_BLOCK / b))                  # check / deghost grid: a multiple of it, >= 8 px
+    extra = {}
+    if not a.no_align:
+        areport = align(frames, anchor, e_ref, a.sat_frac)
+        extra["alignment"] = {"anchor": frames[anchor]["path"].name, "method": "chained phase correlation "
+                              "(2x2-binned log radiance in the common range, sub-pixel), per-CFA-plane bilinear "
+                              "resampling", "frames": areport}
+        print("alignment to " + frames[anchor]["path"].name + ": " + ", ".join(
+            f"{r['file']} {r['shift_yx_px'][0]:+.1f},{r['shift_yx_px'][1]:+.1f} px" + ("" if r.get("note", "ok") == "ok"
+                                                                            else f" ({r['note']})")
+            for r in areport if not r.get("anchor")))
+    keep, dropped, dstats = None, None, None
+    if not a.no_deghost:
+        keep, dropped, dstats = deghost_masks(frames, anchor, e_ref, a.sat_frac, a.ghost_threshold, bc)
+        extra["deghost"] = dstats
+        print(f"deghosting: a frame was dropped for motion in {100 * dstats['dropped_fraction']:.1f}% of the frame")
+
+    merged, ref, h_ceil, mstats, dom, no_frame = merge(frames, a.sat_frac, keep)
     codes, comp = compand(merged, ref, h_ceil, a.compand_bits)
     name = a.name or (ref["path"].stem + "_hdr")
     out_dir = Path(a.out_dir)
-    b = block_size(merged.shape[1])                            # thumbnail grid
-    bc = b * int(np.ceil(MIN_CHECK_BLOCK / b))                  # check grid: a multiple of it, >= 8 px
-    check, dis, compared = artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc)
-    extra = {"artifact_check": check}
+    check, dis, compared = artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc, keep)
+    extra["artifact_check"] = check
     thumb = None
     if not a.no_thumbnail:
         out_dir.mkdir(parents=True, exist_ok=True)
         evs = ", ".join(f"{np.log2(f['E'] / ref['E']):+.1f}" for f in frames)
         title = f"{name}: {len(frames)} frames (EV {evs}), HDR ceiling {h_ceil:.1f}x reference"
         thumb = make_thumbnail(out_dir / (name + "_thumb.jpg"), frames, merged, ref, h_ceil, dom, no_frame,
-                               check, dis, compared, b, title)
+                               check, dis, compared, b, title, dropped, bc)
         if thumb:
             extra["thumbnail"] = thumb.name
     raw_path, json_path = build_outputs(codes, comp, frames, ref, h_ceil, mstats, a.sat_frac,

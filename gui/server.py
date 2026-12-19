@@ -172,6 +172,10 @@ def build_command(tool, params):
         argv += ["--ghost-threshold", str(as_float(params.get("ghost_threshold", 0.1), "ghost threshold", 0.01, 1.0))]
         if params.get("no_thumbnail"):
             argv.append("--no-thumbnail")
+        if params.get("no_align"):
+            argv.append("--no-align")
+        if params.get("no_deghost"):
+            argv.append("--no-deghost")
         if optional_path(params.get("sensorsim")):
             argv += ["--sensorsim", optional_path(params["sensorsim"])]
         return argv, out
