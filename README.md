@@ -13,6 +13,23 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 
+### Merge check thumbnail (`<name>_thumb.jpg`)
+
+Every HDR merge also writes a 2 x 2 contact sheet next to the `.raw` (needs Pillow; `--no-thumbnail` to skip):
+
+| | |
+|---|---|
+| **Longest frame alone**: what clipped without the merge | **HDR merge**: tone-mapped, AsShotNeutral white balance, camera RGB |
+| **Frame used**: which exposure each area comes from (seams sit on these borders) | **Ghost check**: red where frames disagree |
+
+The ghost check compares, on 8 x 8-pixel (or larger) blocks, every frame that is well exposed there (5% to
+`--sat-frac` of its range) with the merged value after exposure scaling. Motion, misalignment or a bad seam
+shows up as a relative difference above `--ghost-threshold` (default 10%); block averaging keeps sensor noise
+far below that. The verdict is **clean** when at most 0.5% of the compared blocks are flagged. It is printed,
+stored in the JSON under `hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI
+after a merge. The merge does no alignment, so a handheld burst with motion will be flagged: re-shoot it or
+leave it out.
+
 ## Browser GUI
 
 A local web page for the same tools. It runs on Python 3 and works on Windows, macOS and Linux.

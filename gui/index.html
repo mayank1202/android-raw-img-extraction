@@ -88,6 +88,8 @@ ul.plain li.active { background:var(--soft); }
 #modal .body { overflow:auto; padding:10px; }
 #modal img { width:min(960px, 88vw); max-height:80vh; object-fit:contain; display:block; }
 #modal pre { font:12px/1.45 var(--mono); margin:0; white-space:pre-wrap; }
+#thumb img { width:100%; border-radius:8px; border:1px solid var(--line); cursor:zoom-in; display:block; margin-top:6px; }
+#thumb .verdict { font-size:13px; margin-top:10px; }
 #toast { position:fixed; right:16px; bottom:16px; background:var(--ink); color:var(--panel); padding:8px 14px; border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; }
 #toast.show { opacity:.95; }
 kbd { font:11px var(--mono); border:1px solid var(--line); border-radius:4px; padding:0 4px; }
@@ -156,6 +158,7 @@ kbd { font:11px var(--mono); border:1px solid var(--line); border-radius:4px; pa
     <div class="cmd" id="cmd"></div>
     <div id="hints"></div>
     <pre id="log">Run a tool to see its output here.</pre>
+    <div id="thumb"></div>
     <h3>Output files <span class="grow"></span>
       <button class="link" id="showout" disabled>Show in file list</button>
       <button class="link" id="revealout" disabled>Open folder</button></h3>
@@ -182,6 +185,8 @@ const TOOLS = {
     { n: "name", l: "Output name", t: "text", p: "<reference frame>_hdr", info: 1, help: "File name stem for the .raw and .json." },
     { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16, adv: 1, info: 1, help: "Bit depth of the stored codes. Raised automatically if the sensor needs more." },
     { n: "sat_frac", l: "Saturation threshold", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01, adv: 1, info: 1, help: "Fraction of white level treated as clipped. Lower it if highlights show artefacts." },
+    { n: "ghost_threshold", l: "Ghost threshold", t: "number", d: 0.1, min: 0.01, max: 1, step: 0.01, adv: 1, info: 1, help: "Relative difference between frames that counts as ghosting in the check (0.1 = 10%)." },
+    { n: "no_thumbnail", l: "No check thumbnail", t: "check", adv: 1, info: 1, help: "Skip <name>_thumb.jpg (the contact sheet that shows the merge is artifact-free)." },
     { n: "sensorsim", l: "sensorsim path", t: "path", p: "efficient-isp/sensorsim", adv: 1, info: 1, help: "Optional. Validates the record with sensim.record." },
     { n: "info", l: "Metadata only", t: "check", help: "Just print the burst's ISO/exposure table; write nothing." } ] },
   dng: { label: "DNG → sensorsim", desc: "Converts each DNG (with its paired JPEG) into a sensorsim raw + capture record, for training or inference.",
@@ -623,6 +628,18 @@ async function pollJob() {
 
 function renderOutputs(j) {
   const out = $("outputs"); out.innerHTML = "";
+  const tbox = $("thumb");
+  const thumb = j.status === "done" && j.outputs.find((f) => f.new && /_thumb\.jpe?g$/i.test(f.name));
+  if (!thumb) tbox.innerHTML = "";
+  else if (tbox.dataset.path !== thumb.path + thumb.mtime) {
+    tbox.innerHTML = ""; tbox.dataset.path = thumb.path + thumb.mtime;
+    const line = j.log.find((l) => l.startsWith("ghost check:")) || "";
+    const clean = /ghost check: clean/.test(line);
+    tbox.append(el("h3", {}, "Merge check"),
+      line ? el("div", { class: "verdict " + (clean ? "status-done" : "status-running") }, (clean ? "✓ " : "⚠ ") + line.replace(/^ghost check:\s*/, "")) : null,
+      el("img", { src: "/api/preview?path=" + encodeURIComponent(thumb.path) + "&t=" + thumb.mtime, alt: "Merge check contact sheet",
+        title: "Click to enlarge", onclick: () => preview(thumb.path) }));
+  }
   $("showout").disabled = $("revealout").disabled = !j.folder;
   $("showout").onclick = () => openFolder(j.folder);
   $("revealout").onclick = () => post("/api/reveal", { path: j.folder }).then(() => toast("Opened in your file manager")).catch((e) => toast(e.message));

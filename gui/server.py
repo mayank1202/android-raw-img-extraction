@@ -169,6 +169,9 @@ def build_command(tool, params):
             argv += ["--name", name]
         argv += ["--compand-bits", str(as_int(params.get("compand_bits", 12), "compand bits", 8, 16)),
                  "--sat-frac", str(as_float(params.get("sat_frac", 0.97), "saturation fraction", 0.5, 1.0))]
+        argv += ["--ghost-threshold", str(as_float(params.get("ghost_threshold", 0.1), "ghost threshold", 0.01, 1.0))]
+        if params.get("no_thumbnail"):
+            argv.append("--no-thumbnail")
         if optional_path(params.get("sensorsim")):
             argv += ["--sensorsim", optional_path(params["sensorsim"])]
         return argv, out
