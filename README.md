@@ -13,6 +13,10 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 
+For very dark scenes (longest frame's median below 5% of its range) the HDR merge switches to an
+exposure-weighted mean that keeps below-black noise, with no alignment or deghosting, so hold the
+phone still. Force either method with `--merge standard` or `--merge lowlight`.
+
 ### Merge check thumbnail (`<name>_thumb.jpg`)
 
 Every HDR merge also writes a 2 x 2 contact sheet next to the `.raw` (needs Pillow; `--no-thumbnail` to skip):

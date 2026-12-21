@@ -53,6 +53,12 @@ Method
      pedestal included, as isp_decomp's SensorSpec and decompand.py read them. Decompanding is
      then  linear = D(code) - P  (efficient-isp: black_domain "lin"; decompand.py: its default).
 
+Low light (--merge auto|standard|lowlight): the hat weights of step 6 grow with the signal itself, so
+near black they favour positive noise and lift the blacks (colour cast, speckle). When the longest
+frame's median is below 5% of its range, auto uses an exposure-weighted mean (w = E_i / E_ref,
+below-black samples kept) instead of steps 4-6: no alignment or deghosting, which noise defeats, so
+the phone must be still, and the ghost check is reported as not reliable.
+
 Limitations: alignment is a single global translation (no rotation, no parallax), deghosted areas
 keep the noise of the one frame they come from, and there is no per-frame lens-shading / noise
 correction. The output is one exposure's worth of DN with an extended,
@@ -352,6 +358,40 @@ def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
              "per_frame_dropped_fraction": {frames[i]["path"].name: round(float(dropped[i].mean()), 6)
                                             for i in range(n)}}
     return maps, dropped.any(0), stats
+
+
+LOWLIGHT_MEDIAN = 0.05              # --merge auto: longest frame's median below this share of its range
+LOWLIGHT_METHOD = ("exposure-weighted mean of relative radiance (w = E_i / E_ref), below-black samples "
+                   "kept, saturated samples excluded; no alignment or deghosting")
+
+
+def is_low_light(frames):
+    f = max(frames, key=lambda f: f["E"])
+    return float(np.median(_u(f))) < LOWLIGHT_MEDIAN
+
+
+def lowlight_merge(frames, sat_frac):
+    """Same return values as merge(), for scenes near black. u is NOT clipped at 0."""
+    ref = max(frames, key=lambda f: f["E"])
+    e_ref = ref["E"]
+    h_ceil = e_ref / min(f["E"] for f in frames)
+    num = np.zeros_like(ref["mosaic"], dtype=np.float32)
+    den = np.zeros_like(num)
+    best = np.zeros_like(num)
+    dom = np.zeros(num.shape, np.uint8)
+    for k, f in enumerate(frames):
+        u = (f["mosaic"] - f["black"]) / np.maximum(f["white"] - f["black"], 1.0)
+        wt = np.where(u < sat_frac, np.float32(f["E"] / e_ref), np.float32(0))
+        num += wt * u * np.float32(e_ref / f["E"])
+        den += wt
+        better = wt > best
+        best = np.where(better, wt, best)
+        dom[better] = k
+    merged = np.where(den > 0, num / np.maximum(den, 1e-12), h_ceil)
+    merged = np.minimum(merged, h_ceil).astype(np.float32)     # negatives stay: compand adds the pedestal
+    stats = {"pixels_without_usable_frame": int((den <= 0).sum()),
+             "pixels_at_hdr_ceiling": int((merged >= h_ceil - 1e-6).sum())}
+    return merged, ref, h_ceil, stats, dom, den <= 0
 
 
 def merge(frames, sat_frac, keep=None):
@@ -735,6 +775,8 @@ def main():
                     help="normalised code at/above which a sample counts as saturated (default 0.97)")
     ap.add_argument("--ghost-threshold", type=float, default=0.10,
                     help="relative difference between frames that counts as ghosting (default 0.10)")
+    ap.add_argument("--merge", choices=("auto", "standard", "lowlight"), default="auto",
+                    help="auto (default): lowlight when the longest frame is near black, else standard")
     ap.add_argument("--no-thumbnail", action="store_true", help="do not write <name>_thumb.jpg")
     ap.add_argument("--no-align", action="store_true", help="do not register the frames to each other")
     ap.add_argument("--no-deghost", action="store_true",
@@ -765,6 +807,11 @@ def main():
     b = block_size(frames[0]["mosaic"].shape[1])                # thumbnail grid
     bc = b * int(np.ceil(MIN_CHECK_BLOCK / b))                  # check / deghost grid: a multiple of it, >= 8 px
     extra = {}
+    low = a.merge == "lowlight" or (a.merge == "auto" and is_low_light(frames))
+    if low:
+        a.no_align = a.no_deghost = True
+        extra["method"] = LOWLIGHT_METHOD
+        print("low-light merge: exposure-weighted mean, no alignment or deghosting (keep the phone still)")
     if not a.no_align:
         areport = align(frames, anchor, e_ref, a.sat_frac)
         extra["alignment"] = {"anchor": frames[anchor]["path"].name, "method": "chained phase correlation "
@@ -780,11 +827,14 @@ def main():
         extra["deghost"] = dstats
         print(f"deghosting: a frame was dropped for motion in {100 * dstats['dropped_fraction']:.1f}% of the frame")
 
-    merged, ref, h_ceil, mstats, dom, no_frame = merge(frames, a.sat_frac, keep)
+    merged, ref, h_ceil, mstats, dom, no_frame = (lowlight_merge(frames, a.sat_frac) if low
+                                                  else merge(frames, a.sat_frac, keep))
     codes, comp = compand(merged, ref, h_ceil, a.compand_bits)
     name = a.name or (ref["path"].stem + "_hdr")
     out_dir = Path(a.out_dir)
     check, dis, compared = artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc, keep)
+    if low:
+        check["verdict"] = "not reliable in low light"
     extra["artifact_check"] = check
     thumb = None
     if not a.no_thumbnail:
