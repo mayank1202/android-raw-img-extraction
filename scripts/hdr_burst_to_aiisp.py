@@ -10,6 +10,13 @@ validator are reused, so the output matches the rest of the AI-ISP pipeline.
   python hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr --name hdr_0001
   python hdr_burst_to_aiisp.py DCIM/OpenCamera/burst_folder --out-dir data/s24/hdr
 
+  python hdr_burst_to_aiisp.py --mode training IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
+
+--mode training writes the full training JSON (record_type "training"): everything below, plus the scene
+light (--cct, or "Test conditions.txt" next to the DNGs, else the phone's estimate), white balance, colour
+matrix, noise, lens shading, distortion, every readable DNG/EXIF tag except GPS, per-frame phone estimates,
+and Open Camera's HDR JPEG as target (<name>_ref.jpg, <name>_gt.npz) when one is found or given.
+
 Outputs (in --out-dir):
   <name>.raw   headerless uint16 little-endian Bayer codes, row-major, companded (codes incl. black)
   <name>.json  flat sensorsim keys (record.to_meta) + capture_record (schema efficient-isp/raw-capture
@@ -61,6 +68,8 @@ companded highlight range; exposure.time_s is the reference (longest) frame's ex
 
 import argparse
 import json
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -74,7 +83,8 @@ HDR_METHOD = ("inverse-variance merge of relative radiance (x = u * E_ref / E_i,
               "below-black samples kept")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
-REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup")
+REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup",
+                     "find_condition", "label_light")
 _SR = None                                   # sensim.record module, when importable
 
 
@@ -775,6 +785,86 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
     return raw_path, json_path
 
 
+def find_hdr_jpeg(dngs):
+    """Open Camera's HDR JPEG of this burst: same name without the frame number, "HDR" in it."""
+    prefix = re.sub(r"[_-]\d{1,2}$", "", dngs[0].stem)
+    hits = [p for p in sorted(dngs[0].parent.iterdir()) if p.suffix.lower() in (".jpg", ".jpeg")
+            and p.stem.startswith(prefix) and "hdr" in p.stem[len(prefix):].lower()
+            and not p.stem.lower().endswith(("_thumb", "_ref"))]
+    if len(hits) > 1:
+        print("  WARNING: more than one HDR JPEG fits (" + ", ".join(p.name for p in hits)
+              + "); choose one with --hdr-jpeg", file=sys.stderr)
+    return hits[0] if len(hits) == 1 else None
+
+
+def training_crop(jpg, scan_info):
+    """Raw area the JPEG covers: "default" when it matches the DNG's DefaultCrop, else "active"."""
+    if jpg is None or not scan_info["default_hw"]:
+        return "active"
+    from PIL import Image
+    with Image.open(jpg) as im:
+        wh = set(im.size)
+    fits = wh == set(scan_info["default_hw"]) and wh != set(scan_info["active_hw"])
+    return "default" if fits else "active"
+
+
+def make_training(json_path, frames, ref, jpg, cond, group=None, base_iso=None, base_src=None):
+    """Turn the JSON build_outputs wrote into the full training sidecar; write the target files."""
+    out, name = json_path.parent, json_path.stem
+    base = json.loads(json_path.read_text())
+    rec = base["capture_record"]
+    if base_iso:                                   # one analog-gain reference across several bursts
+        rec["exposure"]["analog_gain"] = base["analog_gain"] = ref["iso"] / base_iso
+        rec["extensions"]["android_dng"].update(base_iso=base_iso, base_iso_source=base_src)
+    h, w = base["height"], base["width"]
+    ref_info, gt = None, {}
+    if jpg is not None:
+        img, geo = d2a.jpeg_to_sensor(jpg, ref["scan"]["orientation"])
+        aligned = tuple(img.shape[:2]) == (h, w)
+        shutil.copyfile(jpg, out / (name + "_ref.jpg"))
+        ref_info = {"file": name + "_ref.jpg", "source_file": jpg.name, **geo,
+                    "sensor_oriented_wh": [img.shape[1], img.shape[0]],
+                    "aligned_with_raw": aligned, "in_gt_npz": aligned}
+        if aligned:
+            gt["ref_isp_rgb8"] = img.transpose(2, 0, 1)
+        else:
+            print(f"  WARNING {name}: HDR JPEG {img.shape[1]}x{img.shape[0]} != raw {w}x{h}; "
+                  "kept as a file only, NOT usable as a pixel target", file=sys.stderr)
+    lsc = d2a.lsc_full(ref["info"])
+    if lsc is not None:
+        gt["lsc_gain"] = lsc
+    if gt:
+        np.savez_compressed(out / (name + "_gt.npz"), **gt)
+
+    meta = d2a.build_training_sidecar(rec, ref["info"], ref["scan"], ref_info)
+    train_dng, train_fmt = meta["dng"], meta["format"]
+    meta.update(base)                              # HDR mode / companding keys take precedence
+    meta["dng"] = {**train_dng, **base["dng"]}
+    meta["format"] = {**train_fmt, **base["format"],
+                      "ref_isp_rgb8": "Open Camera HDR JPEG as (3, h, w) uint8 in sensor orientation; "
+                                      "display-referred and tone-mapped, not linear scene truth"}
+    meta["record_type"] = meta["capture_record"]["record_type"] = "training"
+    meta["saturation_dn"] = meta["hdr_white_linear"]
+    meta.setdefault("reference_output", None)
+    truth = meta["truth_source"]
+    if ref_info:
+        truth["ref_isp_rgb8"] = "Open Camera HDR output (JPEG), display-referred"
+    if "noise" in meta:
+        truth["noise"] += "; describes one reference-frame sample, not the merged pixels"
+    by_file = {f["path"].name: f for f in frames}
+    for e in meta["hdr_burst"]["frames"]:          # what the phone estimated for each exposure
+        f = by_file[e["file"]]
+        m = d2a.build_training_sidecar(rec, f["info"], f["scan"], None)
+        e.update({k: m[k] for k in ("awb_white_raw", "awb_gains", "noise") if k in m})
+        if "illuminant_cct" in m:
+            e["phone_illuminant_cct"] = m["illuminant_cct"]
+        e["tags"] = m["dng"]["tags"]
+    meta["capture_record"]["extensions"]["hdr_burst"] = base["capture_record"]["extensions"]["hdr_burst"]
+    d2a.label_light(meta, cond, group)
+    json_path.write_text(json.dumps(meta, indent=1, default=json_default))
+    return meta, ref_info
+
+
 def show_info(paths):
     rows = []
     for p in paths:
@@ -806,6 +896,14 @@ def main():
                     help="normalised code at/above which a sample counts as saturated (default 0.97)")
     ap.add_argument("--ghost-threshold", type=float, default=0.10,
                     help="relative difference between frames that counts as ghosting (default 0.10)")
+    ap.add_argument("--mode", choices=("training", "inference"), default="inference",
+                    help="training: full JSON with scene light, phone estimates and target; "
+                         "inference (default): capture record only")
+    ap.add_argument("--cct", type=float, help="training: known colour temperature of the scene light, in K")
+    ap.add_argument("--light", help="training: name of the light source")
+    ap.add_argument("--conditions", help="training: conditions file (default: 'Test conditions.txt' next to the DNGs)")
+    ap.add_argument("--hdr-jpeg", type=Path, help="training: target JPEG (default: the burst's *HDR*.jpg)")
+    ap.add_argument("--base-iso", type=float, help="ISO of analog gain 1 (default: lowest ISO in the burst)")
     ap.add_argument("--no-thumbnail", action="store_true", help="do not write <name>_thumb.jpg")
     ap.add_argument("--no-align", action="store_true", help="do not register the frames to each other")
     ap.add_argument("--no-deghost", action="store_true",
@@ -825,14 +923,23 @@ def main():
     sr = load_sensorsim(a.sensorsim)
     print(f"records validated with {'sensim.record (sensorsim)' if sr else 'built-in checks (sensorsim not found)'}")
 
-    frames = [load_frame(p, "active") for p in paths]
+    train = a.mode == "training"
+    jpg, cond, crop = None, None, "active"
+    if train:
+        jpg = a.hdr_jpeg or find_hdr_jpeg(paths)
+        if jpg and not jpg.is_file():
+            sys.exit(f"{jpg}: not found")
+        cond = d2a.find_condition(paths[0], a.cct, a.light, a.conditions)
+        crop = training_crop(jpg, d2a.scan(paths[0]))
+    frames = [load_frame(p, crop) for p in paths]
     check_group(frames)
     frames.sort(key=lambda f: f["E"])
     for f in frames:
         print(f"  {f['path'].name}: t={f['t']:.6g}s ISO={f['iso']:g} white={f['white']:g}")
 
     e_ref = max(f["E"] for f in frames)
-    anchor = pick_anchor(frames, a.sat_frac)
+    # with a target: the middle exposure, the base image of Open Camera's HDR alignment
+    anchor = len(frames) // 2 if jpg else pick_anchor(frames, a.sat_frac)
     b = block_size(frames[0]["mosaic"].shape[1])                # thumbnail grid
     bc = b * int(np.ceil(MIN_CHECK_BLOCK / b))                  # check / deghost grid: a multiple of it, >= 8 px
     extra = {}
@@ -869,6 +976,19 @@ def main():
             extra["thumbnail"] = thumb.name
     raw_path, json_path = build_outputs(codes, comp, frames, ref, h_ceil, mstats, a.sat_frac,
                                         out_dir, name, extra)
+    base_iso = a.base_iso or min(f["iso"] for f in frames)
+    if train:
+        meta, ref_info = make_training(json_path, frames, ref, jpg, cond, base_iso=base_iso,
+                                       base_src="--base-iso" if a.base_iso else "lowest ISO in the burst")
+        print("training JSON: " + d2a.describe_cct(meta))
+        print("training target: " + (f"{ref_info['source_file']} -> {ref_info['file']}" if ref_info else
+                                     "none, no HDR JPEG found for this burst (set it with --hdr-jpeg)"))
+    elif a.base_iso:
+        meta = json.loads(json_path.read_text())
+        rec = meta["capture_record"]
+        rec["exposure"]["analog_gain"] = meta["analog_gain"] = ref["iso"] / base_iso
+        rec["extensions"]["android_dng"].update(base_iso=base_iso, base_iso_source="--base-iso")
+        json_path.write_text(json.dumps(meta, indent=1))
 
     h, w = codes.shape
     print(f"reference: {ref['path'].name} (longest exposure); HDR ceiling {h_ceil:.2f}x reference")

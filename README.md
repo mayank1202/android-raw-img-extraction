@@ -64,6 +64,11 @@ Without `--open`, start the server and visit that address yourself.
   within 3 s) appear as a card with their EV spread. Click **Merge now**.
 - **It suggests the tool:** the right panel says which tool fits the selection and why, and the
   plan line says exactly what will be written where before you press **Run**.
+- **Training JSON:** set *JSON type* to `training` on **HDR burst merge**, or convert a whole capture folder
+  with **Training dataset**. The light's CCT comes from the *Light CCT* field or from `Test conditions.txt`
+  (one line per capture, such as `IMG_20261221_083701 3500K HomeDepot_LED`); without either, the phone's
+  estimate is used. `illuminant_cct_source` in the JSON says which, and `phone_illuminant_cct` always keeps
+  the phone's value. The JSON also holds every readable DNG and EXIF tag, except the GPS position.
 - **Every option is explained**, with rarely used ones under *Advanced*. Your options, folder and
   recent folders are remembered.
 - **Results:** live log, plain-language hints when a run fails, output files marked *new*, quick
@@ -90,6 +95,8 @@ python scripts/extract_bayer.py DCIM/OpenCamera -r --out-dir out/raw
 python scripts/decompand.py --meta out/raw/photo_meta.json --output-bitdepth 8 --gamma 2.2
 python scripts/dng_to_aiisp.py --mode training DCIM/OpenCamera --out-dir data/s24/train
 python scripts/hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
+python scripts/hdr_burst_to_aiisp.py --mode training --cct 4100 IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
+python scripts/s24_dataset_to_aiisp.py DCIM/OpenCamera --out-dir data/s24/train
 ```
 
 `hdr_burst_to_aiisp.py` needs `dng_to_aiisp.py` in the same folder as the script. Run

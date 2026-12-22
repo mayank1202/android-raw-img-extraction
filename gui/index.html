@@ -179,24 +179,42 @@ kbd { font:11px var(--mono); border:1px solid var(--line); border-radius:4px; pa
 // ======================= tool definitions =======================
 // t: text | path | select | number | check ; adv: under "Advanced" ; info: hidden when "info only" is on
 const TOOLS = {
-  hdr: { label: "HDR burst merge", desc: "Merges 2+ DNGs of one scene, shot at different exposures, into one companded HDR raw plus a sensorsim JSON.",
+  hdr: { label: "HDR burst merge", desc: "Merges 2+ DNGs of one scene, shot at different exposures, into one companded HDR raw plus a training or inference JSON.",
     needs: { min: 2, kinds: ["dng"] }, fields: [
+    { n: "mode", l: "JSON type", t: "select", o: ["training", "inference"], d: "training", info: 1, help: "training: everything known about the image (CCT, white balance, colour matrix, noise, lens shading, all DNG tags) plus the HDR JPEG as target. inference: only what a real sensor delivers." },
+    { n: "cct", l: "Light CCT (K)", t: "text", p: "from Test conditions.txt, else phone estimate", info: 1, training: 1, help: "Known colour temperature of the scene light, e.g. 4100. Leave empty to read it from “Test conditions.txt” beside the DNGs. The phone's own estimate is always stored too." },
+    { n: "light", l: "Light source", t: "text", p: "e.g. HomeDepot_LED", info: 1, training: 1, help: "Optional name of the lamp, stored in the JSON." },
     { n: "out_dir", l: "Output folder", t: "path", p: "hdr_out next to the first frame", info: 1, help: "Leave empty for an hdr_out folder beside the captures." },
     { n: "name", l: "Output name", t: "text", p: "<reference frame>_hdr", info: 1, help: "File name stem for the .raw and .json." },
     { n: "compand_bits", l: "Compand bits", t: "number", d: 12, min: 8, max: 16, adv: 1, info: 1, help: "Bit depth of the stored codes. Raised automatically if the sensor needs more." },
     { n: "sat_frac", l: "Saturation threshold", t: "number", d: 0.97, min: 0.5, max: 1, step: 0.01, adv: 1, info: 1, help: "Fraction of white level treated as clipped. Lower it if highlights show artefacts." },
+    { n: "conditions", l: "Conditions file", t: "path", p: "Test conditions.txt beside the DNGs", adv: 1, info: 1, training: 1, help: "Text file with one line per capture, such as “IMG_20261221_083701 3500K HomeDepot_LED”." },
+    { n: "hdr_jpeg", l: "HDR JPEG", t: "path", p: "found by name beside the DNGs", adv: 1, info: 1, training: 1, help: "Target image for training. Without one, the JSON is still written, with no target." },
+    { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in the burst", adv: 1, info: 1, help: "ISO at analog gain 1. Use the same value for every burst you train on together." },
     { n: "no_align", l: "No alignment", t: "check", adv: 1, info: 1, help: "Don't register the frames (only for a tripod shot)." },
     { n: "no_deghost", l: "No deghosting", t: "check", adv: 1, info: 1, help: "Blend every usable frame everywhere, even where something moved." },
     { n: "ghost_threshold", l: "Ghost threshold", t: "number", d: 0.1, min: 0.01, max: 1, step: 0.01, adv: 1, info: 1, help: "Relative difference between frames that counts as motion: used to drop moving areas and in the check (0.1 = 10%)." },
     { n: "no_thumbnail", l: "No check thumbnail", t: "check", adv: 1, info: 1, help: "Skip <name>_thumb.jpg (the contact sheet that shows the merge is artifact-free)." },
     { n: "sensorsim", l: "sensorsim path", t: "path", p: "efficient-isp/sensorsim", adv: 1, info: 1, help: "Optional. Validates the record with sensim.record." },
     { n: "info", l: "Metadata only", t: "check", help: "Just print the burst's ISO/exposure table; write nothing." } ] },
+  dataset: { label: "Training dataset", desc: "Converts a whole folder of HDR captures (3 DNG + 3 JPEG + HDR JPEG each) and its “Test conditions.txt” into training samples: one per exposure and one per HDR merge.",
+    needs: { min: 0 }, fields: [
+    { n: "dataset", l: "Dataset folder", t: "path", p: "the folder open on the left", help: "Folder with the captures and Test conditions.txt." },
+    { n: "out_dir", l: "Output folder", t: "path", p: "<dataset>_train beside it", info: 1, help: "Must be new or empty, and outside the dataset folder." },
+    { n: "info", l: "Check only", t: "check", help: "List the captures and the CCT each one gets; write nothing." },
+    { n: "conditions", l: "Conditions file", t: "path", p: "Test conditions.txt in the dataset", adv: 1, help: "One line per capture, such as “IMG_20261221_083701 3500K HomeDepot_LED”." },
+    { n: "by_order", l: "Lines are in capture order", t: "check", adv: 1, help: "Only if the lines name no files: oldest capture first." },
+    { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in the dataset", adv: 1, info: 1, help: "ISO at analog gain 1." },
+    { n: "sensorsim", l: "sensorsim path", t: "path", p: "efficient-isp/sensorsim", adv: 1, info: 1, help: "Optional. Validates records with sensim.record." } ] },
   dng: { label: "DNG → sensorsim", desc: "Converts each DNG (with its paired JPEG) into a sensorsim raw + capture record, for training or inference.",
     needs: { min: 1, kinds: ["dng", "dir"] }, fields: [
-    { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training", info: 1, help: "training: raw + sidecar with phone-ISP targets + JPEG ground truth. inference: raw + capture record only." },
+    { n: "mode", l: "Mode", t: "select", o: ["training", "inference"], d: "training", info: 1, help: "training: everything known about the image (CCT, white balance, colour matrix, noise, lens shading, all DNG tags) plus the JPEG as target. inference: raw + capture record only." },
+    { n: "cct", l: "Light CCT (K)", t: "text", p: "from Test conditions.txt, else phone estimate", info: 1, training: 1, help: "Known colour temperature of the scene light, e.g. 4100. Leave empty to read it from “Test conditions.txt” beside the DNGs. The phone's own estimate is always stored too." },
+    { n: "light", l: "Light source", t: "text", p: "e.g. HomeDepot_LED", info: 1, training: 1, help: "Optional name of the lamp, stored in the JSON." },
     { n: "out_dir", l: "Output folder", t: "path", p: "default folder", info: 1, help: "Sub-folder layout is mirrored." },
     { n: "recursive", l: "Include sub-folders", t: "check", help: "For selected folders: also scan inside them." },
     { n: "crop", l: "Crop", t: "select", o: ["auto", "active", "default", "full"], d: "auto", adv: 1, info: 1, help: "auto: training uses the area the JPEG covers, inference uses the active area." },
+    { n: "conditions", l: "Conditions file", t: "path", p: "Test conditions.txt beside the DNGs", adv: 1, info: 1, training: 1, help: "Text file with one line per capture, such as “IMG_20261221_083701 3500K HomeDepot_LED”." },
     { n: "jpeg_dir", l: "JPEG folder", t: "path", p: "next to each DNG", adv: 1, info: 1, help: "Where the paired JPEGs are, if not beside the DNGs." },
     { n: "base_iso", l: "Base ISO", t: "text", p: "lowest ISO in the inputs", adv: 1, info: 1, help: "ISO at analog gain 1." },
     { n: "no_ref_array", l: "Smaller ground truth", t: "check", adv: 1, info: 1, help: "Don't store the decoded JPEG in _gt.npz (keep only the _ref.jpg copy)." },
@@ -219,9 +237,12 @@ const TOOLS = {
     { n: "black_before", l: "Black before decompand", t: "check", adv: 1, help: "Subtract black level before applying the knee points." },
     { n: "intermediates", l: "Save intermediates", t: "check", adv: 1, help: "Also write the linear mosaics from each step." } ] },
 };
-const TOOL_ORDER = ["hdr", "dng", "extract", "inspect", "decompand"];
+const TOOL_ORDER = ["hdr", "dataset", "dng", "extract", "inspect", "decompand"];
 
 const HINTS = [
+  [/cannot match the conditions/i, "Each line of Test conditions.txt must name its capture, e.g. “IMG_20261221_083701 3500K”. Compare the two lists in the log."],
+  [/is not empty; choose a new folder/i, "Choose a new or empty output folder for the dataset."],
+  [/older than it needs/i, "The scripts are from different versions. Run git pull so they all match."],
   [/No module named '?numpy/i, "numpy is missing. Install it with:  pip install numpy"],
   [/No module named '?rawpy/i, "rawpy isn't installed. Run  pip install rawpy  or set Advanced → Decoder to builtin or tifffile."],
   [/No module named '?tifffile/i, "tifffile isn't installed:  pip install tifffile"],
@@ -488,7 +509,7 @@ function renderForm() {
   let advCount = 0, advChanged = false;
   for (const f of t.fields) {
     const id = "f_" + f.n;
-    const set = (v) => { vals(tool)[f.n] = v; save(); renderPlan(); if (f.n === "info") renderForm(); };
+    const set = (v) => { vals(tool)[f.n] = v; save(); renderPlan(); if (f.n === "info" || f.n === "mode") renderForm(); };
     let ctl;
     if (f.t === "select") {
       ctl = el("select", { id, onchange: (e) => set(e.target.value) }, ...f.o.map((o) => el("option", { value: o, selected: o === value(tool, f) }, o)));
@@ -506,7 +527,7 @@ function renderForm() {
       const a = analyse(); if (a.metaJson) { vals(tool)[f.n] = a.metaJson; save(); renderForm(); renderPlan(); } else toast("Select a .json file on the left first"); } }, "Use selected"));
     if ((f.t === "text" || f.t === "path" || f.t === "number") && String(vals(tool)[f.n] ?? "") !== "" && String(vals(tool)[f.n]) !== String(f.d ?? ""))
       extras.push(el("button", { class: "tiny", type: "button", title: "Clear", onclick: () => { delete vals(tool)[f.n]; save(); renderForm(); renderPlan(); } }, "✕"));
-    const hidden = infoOn && f.info;
+    const hidden = (infoOn && f.info) || (f.training && value(tool, t.fields.find((x) => x.n === "mode")) !== "training");
     const row = el("div", { class: "field" + (f.t === "check" ? " check" : "") + (hidden ? " hidden" : "") },
       el("label", { for: id }, f.l + (f.req ? " *" : "")),
       el("div", { class: "ctl" }, ctl, ...extras),
@@ -521,6 +542,7 @@ function renderForm() {
 function collectParams() {
   const tool = state.tool, p = {};
   for (const f of TOOLS[tool].fields) p[f.n] = value(tool, f);
+  if (tool === "dataset" && !String(p.dataset || "").trim()) p.dataset = state.folder;
   if (TOOLS[tool].needs.min > 0) p.inputs = state.selected.slice();
   return p;
 }
@@ -531,6 +553,11 @@ function plan() {
     if (!String(p.meta || "").trim()) return { ok: false, text: "Choose the metadata JSON to decompand." };
     return { ok: true, text: `Decompand ${base(p.meta)} → ${p.output_bitdepth}-bit, gamma ${p.gamma}, written beside it.` };
   }
+  if (tool === "dataset") {
+    if (!p.dataset) return { ok: false, text: "Open the dataset folder on the left." };
+    if (p.info) return { ok: true, text: `List the captures in ${base(p.dataset)} and their CCT.` };
+    return { ok: true, text: `Convert every capture in ${base(p.dataset)} to training samples → ${String(p.out_dir || "").trim() || base(p.dataset) + "_train beside it"}.` };
+  }
   const n = state.selected.length;
   if (n < t.needs.min) return { ok: false, text: tool === "hdr" ? "Select 2 or more DNG frames of one burst (or click a detected burst)." : "Select at least one file or folder on the left." };
   if (tool === "hdr") {
@@ -538,7 +565,7 @@ function plan() {
     if (a.knownE.length === n && a.distinct < 2) return { ok: true, warn: true, text: "⚠ All frames have the same exposure, so a merge adds no dynamic range. Run anyway?" };
     if (p.info) return { ok: true, text: `Print the exposure table for ${n} frames.` };
     const out = String(p.out_dir || "").trim() || "hdr_out beside " + base(state.selected[0]);
-    return { ok: true, text: `Merge ${n} frames → ${String(p.name || "").trim() || "<reference>_hdr"}.raw + .json in ${out}.` };
+    return { ok: true, text: `Merge ${n} frames → ${String(p.name || "").trim() || "<reference>_hdr"}.raw + ${p.mode} JSON in ${out}.` };
   }
   if (tool === "dng") {
     if (a.raws.length) return { ok: false, text: "Only DNGs (or folders of them) work here. Use Extract mosaic for " + [...new Set(a.raws.map(extOf))].join(", ") + "." };

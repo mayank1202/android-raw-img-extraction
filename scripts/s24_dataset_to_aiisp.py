@@ -29,7 +29,6 @@ noise-weighted merge as the others; if it is too dark to align, hold the phone s
 import argparse
 import json
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -39,17 +38,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dng_to_aiisp as d2a          # noqa: E402
 import hdr_burst_to_aiisp as hdr    # noqa: E402
 
-STAMP = re.compile(r"\d{8}_\d{6}")
-COLOUR_KEYS = ("awb_white_raw", "awb_gains", "illuminant_xy", "illuminant_cct", "ccm_cam_to_srgb")
-
-
 # ---------------------------------------------------------------- discovery
 def discover(root):
     """[{key, stamp, folder, dngs, jpegs (one per DNG), hdr_jpeg}] in capture order."""
     files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in (".dng", ".jpg", ".jpeg"))
     raw_groups = {}
     for p in files:
-        m = STAMP.search(p.name)
+        m = d2a.STAMP.search(p.name)
         key = (str(p.parent.relative_to(root)), m.group(0) if m else "")
         raw_groups.setdefault(key, []).append(p)
 
@@ -58,6 +53,9 @@ def discover(root):
         key = stamp or folder
         dngs = [p for p in members if p.suffix.lower() == ".dng"]
         jpgs = [p for p in members if p.suffix.lower() != ".dng"]
+        if not dngs:                       # e.g. thumbnails of an earlier run
+            print(f"skipped {len(jpgs)} JPEG(s) without DNGs: {folder}/{jpgs[0].name} ...")
+            continue
         hdrs = [p for p in jpgs if "hdr" in p.stem.lower()]
         plain = [p for p in jpgs if p not in hdrs]
         if not hdrs:                       # no "HDR" in the name: the JPEG that matches no DNG stem
@@ -82,25 +80,9 @@ def discover(root):
     return sorted(groups, key=lambda g: (g["stamp"], g["folder"]))
 
 
-def parse_conditions(path):
-    out = []
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        k = re.search(r"(?<!\d)(\d{4,5})\s*K\b", line, re.I)
-        low = re.search(r"\b(low[ _-]?light|off|dark)\b", line, re.I)
-        if k and low:
-            sys.exit(f"{path.name}: line says both a CCT and lowlight: {line!r}")
-        if k or low:
-            out.append({"line": line.strip(), "cct": int(k.group(1)) if k else None, "lowlight": bool(low),
-                        "light": line[k.end():].strip(" ,;:-") if k else ""})
-    return out
-
-
 def assign(groups, conds, by_order):
     def names(g, line):
-        tokens = [g["stamp"], g["stamp"][-6:]] if g["stamp"] else []
-        if g["folder"] not in (".", ""):
-            tokens.append(Path(g["folder"]).name)
-        return any(t and re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", line) for t in tokens)
+        return d2a.names_capture(line, g["stamp"], Path(g["folder"]).name or None)
 
     hits = [[c for c in conds if names(g, c["line"])] for g in groups]
     if all(len(h) == 1 for h in hits) and len({id(h[0]) for h in hits}) == len(groups):
@@ -113,30 +95,6 @@ def assign(groups, conds, by_order):
              "Write each group's timestamp on its line, or pass --by-order if the lines are in capture order.")
 
 
-# ---------------------------------------------------------------- labels
-def label(meta, group, cond):
-    """Add the lab condition to a training sidecar, in place."""
-    extra = {"group": group["key"], "lowlight": cond["lowlight"], "led_cct_setting_k": cond["cct"],
-             "light_source": cond["light"] or None, "conditions_line": cond["line"]}
-    meta["capture_conditions"] = extra
-    meta["capture_record"].setdefault("extensions", {})["capture_conditions"] = extra
-    truth = meta.setdefault("truth_source", {})
-    if cond["lowlight"]:
-        for k in COLOUR_KEYS:
-            if k in meta:
-                truth[k] = f"{truth.get(k, 'phone estimate')}; low light, no reference illuminant"
-    else:
-        if "illuminant_cct" in meta:
-            meta["phone_illuminant_cct"] = meta["illuminant_cct"]
-            truth["phone_illuminant_cct"] = truth.get("illuminant_cct")
-        meta["illuminant_cct"] = float(cond["cct"])
-        truth["illuminant_cct"] = "LED bulb CCT setting (Test conditions.txt); nominal, not measured"
-
-
-def save(path, meta):
-    path.write_text(json.dumps(meta, indent=1, default=d2a._json_default))
-
-
 # ---------------------------------------------------------------- per exposure
 def do_frames(group, cond, scans, base_iso, base_src, out):
     results = []
@@ -145,11 +103,9 @@ def do_frames(group, cond, scans, base_iso, base_src, out):
     d2a.find_jpeg = lambda dng, jpeg_dir=None: pairs[dng]
     try:
         for dng in group["dngs"]:
-            jp = d2a.process(dng, out, "training", scans[dng], base_iso, base_src, crop="auto")
-            meta = json.loads(jp.read_text())
-            label(meta, group, cond)
-            save(jp, meta)
-            results.append((jp.stem, meta))
+            jp = d2a.process(dng, out, "training", scans[dng], base_iso, base_src, crop="auto",
+                             cond=cond, group=group["key"])
+            results.append((jp.stem, json.loads(jp.read_text())))
     finally:
         d2a.find_jpeg = original
     return results
@@ -157,14 +113,8 @@ def do_frames(group, cond, scans, base_iso, base_src, out):
 
 # ---------------------------------------------------------------- merged HDR
 def do_hdr(group, cond, scans, base_iso, base_src, out, a):
-    from PIL import Image
     jpg = group["hdr_jpeg"]
-    scan0 = scans[group["dngs"][0]]
-    ref_img, geo = d2a.jpeg_to_sensor(jpg, scan0["orientation"])
-    crop = "active"
-    if scan0["default_hw"] and tuple(ref_img.shape[:2]) == tuple(scan0["default_hw"]) != tuple(scan0["active_hw"]):
-        crop = "default"
-
+    crop = hdr.training_crop(jpg, scans[group["dngs"][0]])
     frames = [hdr.load_frame(p, crop) for p in group["dngs"]]
     hdr.check_group(frames)
     frames.sort(key=lambda f: f["E"])
@@ -192,51 +142,12 @@ def do_hdr(group, cond, scans, base_iso, base_src, out, a):
                                check, dis, compared, b, name, dropped, bc)
     if thumb:
         extra["thumbnail"] = thumb.name
-    # writes raw + an inference-type JSON, which is turned into a training sidecar below
+    # writes raw + an inference-type JSON, which make_training turns into the training sidecar
     raw_path, json_path = hdr.build_outputs(codes, comp, frames, ref, ceil, mstats, a.sat_frac, out, name, extra)
-    base = json.loads(json_path.read_text())
-    rec = base["capture_record"]
-    # one analog-gain reference across the whole dataset (build_outputs uses the burst's lowest ISO)
-    rec["exposure"]["analog_gain"] = base["analog_gain"] = ref["iso"] / base_iso
-    rec["extensions"]["android_dng"].update(base_iso=base_iso, base_iso_source=base_src)
-
-    h, w = codes.shape
-    aligned = tuple(ref_img.shape[:2]) == (h, w)
-    shutil.copyfile(jpg, out / (name + "_ref.jpg"))
-    ref_info = {"file": name + "_ref.jpg", "source_file": jpg.name, **geo,
-                "sensor_oriented_wh": [ref_img.shape[1], ref_img.shape[0]],
-                "aligned_with_raw": aligned, "in_gt_npz": aligned}
-    gt = {}
-    if aligned:
-        gt["ref_isp_rgb8"] = ref_img.transpose(2, 0, 1)
-    else:
-        print(f"  WARNING {name}: HDR JPEG {ref_img.shape[1]}x{ref_img.shape[0]} != raw {w}x{h}; "
-              "kept as a file only, NOT usable as a pixel target", file=sys.stderr)
-    lsc = d2a.lsc_full(ref["info"])
-    if lsc is not None:
-        gt["lsc_gain"] = lsc
-    if gt:
-        np.savez_compressed(out / (name + "_gt.npz"), **gt)
-
-    meta = d2a.build_training_sidecar(rec, ref["info"], ref["scan"], ref_info)
-    train_dng, train_fmt = meta["dng"], meta["format"]
-    meta.update(base)                                   # HDR mode / companding keys take precedence
-    meta["dng"] = {**train_dng, **base["dng"]}
-    meta["format"] = {**train_fmt, **base["format"],
-                      "ref_isp_rgb8": "Open Camera HDR JPEG as (3, h, w) uint8 in sensor orientation; "
-                                      "display-referred and tone-mapped, not linear scene truth"}
-    meta["record_type"] = meta["capture_record"]["record_type"] = "training"
-    meta["saturation_dn"] = meta["hdr_white_linear"]
-    truth = meta["truth_source"]
-    truth["ref_isp_rgb8"] = "Open Camera HDR output (JPEG), display-referred"
-    if "noise" in meta:
-        truth["noise"] += "; describes one reference-frame sample, not the merged pixels"
-    label(meta, group, cond)
-    save(json_path, meta)
-
+    meta, ref_info = hdr.make_training(json_path, frames, ref, jpg, cond, group["key"], base_iso, base_src)
     with open(out / "manifest.jsonl", "a") as f:
         f.write(json.dumps({"name": name, "group": group["key"], "cct": cond["cct"],
-                            "reference": ref_info["file"], "reference_aligned": aligned,
+                            "reference": ref_info["file"], "reference_aligned": ref_info["aligned_with_raw"],
                             "ghost_check": check["verdict"]}) + "\n")
     print(f"  -> hdr/{name}  ceiling {ceil:.1f}x  ghost check: {check['verdict']}")
     return name
@@ -261,14 +172,16 @@ def main():
 
     if not a.dataset.is_dir():
         sys.exit(f"{a.dataset}: not a folder")
+    if not hasattr(d2a, "find_condition"):
+        sys.exit("dng_to_aiisp.py next to this script is older than it needs; update it from the same branch")
     cpath = a.conditions
     if cpath is None:
-        found = [p for p in a.dataset.rglob("*") if p.name.lower() == "test conditions.txt"]
+        found = [p for p in a.dataset.rglob("*") if p.name.lower() == d2a.CONDITIONS_NAME]
         if len(found) != 1:
             sys.exit(f"found {len(found)} 'Test conditions.txt' files; pass --conditions")
         cpath = found[0]
     groups = discover(a.dataset)
-    conds, how = assign(groups, parse_conditions(cpath), a.by_order)
+    conds, how = assign(groups, d2a.parse_conditions(cpath), a.by_order)
     print(f"matched by {how}:")
     for g, c in zip(groups, conds):
         print(f"  {g['key']}: {'lowlight' if c['lowlight'] else str(c['cct']) + 'K'}   "
@@ -284,7 +197,7 @@ def main():
     d2a.load_sensorsim(a.sensorsim)
     hdr.load_sensorsim(a.sensorsim)
     hdr.check_dng_to_aiisp()
-    if not hasattr(hdr, "noise_model"):
+    if not hasattr(hdr, "make_training"):
         sys.exit("hdr_burst_to_aiisp.py next to this script is older than it needs; update it from the same branch")
     scans = {p: d2a.scan(p) for g in groups for p in g["dngs"]}
     if len({s["sensor_model"] for s in scans.values()}) != 1:
