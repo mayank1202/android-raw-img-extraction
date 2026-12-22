@@ -13,9 +13,8 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 
-For very dark scenes (longest frame's median below 5% of its range) the HDR merge switches to an
-exposure-weighted mean that keeps below-black noise, with no alignment or deghosting, so hold the
-phone still. Force either method with `--merge standard` or `--merge lowlight`.
+The merge weights each exposure by its expected noise (DNG `NoiseProfile`) and keeps below-black samples,
+so blacks are not lifted. The merged raw and its preview have **no white balance**: the preview looks green.
 
 ### Merge check thumbnail (`<name>_thumb.jpg`)
 
@@ -23,33 +22,31 @@ Every HDR merge also writes a 2 x 2 contact sheet next to the `.raw` (needs Pill
 
 | | |
 |---|---|
-| **Longest frame alone**: what clipped without the merge | **HDR merge**: tone-mapped, AsShotNeutral white balance, camera RGB |
+| **Longest frame alone**, no white balance | **HDR merge**: tone-mapped, no white balance |
 | **Frame used**: which exposure each area comes from (seams sit on these borders) | **Ghost check**: red where frames disagree |
 
-The ghost check compares, on 8 x 8-pixel (or larger) blocks, every frame that is well exposed there (5% to
-`--sat-frac` of its range) with the merged value after exposure scaling. Motion, misalignment or a bad seam
-shows up as a relative difference above `--ghost-threshold` (default 10%); block averaging keeps sensor noise
-far below that. The verdict is **clean** when at most 0.5% of the compared blocks are flagged. It is printed,
-stored in the JSON under `hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI
-after a merge. 
+The ghost check compares block averages (8 x 8 pixels or larger) of every unclipped frame with the merge.
+Motion, misalignment or a bad seam shows up as a difference above `--ghost-threshold` (default 10%) plus the
+expected noise and black-level error. The verdict is **clean** when at most 0.5% of the compared blocks are
+flagged and no more than 5% of the image had a frame rejected. It is printed, stored in the JSON under
+`hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI after a merge.
+
 ### Alignment and deghosting
 
 Open Camera shoots the bracket one exposure after another, so hand shake and anything that moves
 would otherwise appear twice in the merge. Before merging:
 
 - **Alignment** registers each frame to the *anchor* (the frame with the most well-exposed pixels),
-  chained through neighbouring exposures so every pair shares a usable brightness range. It uses phase
-  correlation with sub-pixel accuracy (about 0.3 px on test bursts), then resamples each Bayer colour
-  plane, so the CFA pattern is kept for any shift. Translation only: no rotation or parallax.
+  chained through neighbouring exposures. Phase correlation finds the shift and least squares refines it.
+  Shifts under 0.25 px, or that do not improve the match, are not applied. Very dark bursts cannot be
+  aligned, so keep the phone still. Translation only: no rotation or parallax.
 - **Deghosting** compares every frame, block by block, with the anchor (or, where the anchor is clipped
-  or too dark, the nearest usable exposure). Where a frame disagrees by more than `--ghost-threshold`,
-  it is left out there (grown by one block and feathered), so moving content comes from one frame.
-  Those areas keep that one frame's noise and are shown **yellow** in the thumbnail.
+  the nearest unclipped exposure). Where a frame disagrees by more than `--ghost-threshold` plus noise,
+  it is left out there (grown by one block and feathered). Moving objects and light flicker both cause
+  this. Those areas are shown **yellow** in the thumbnail.
 
 `--no-align` (tripod shots) and `--no-deghost` switch them off. The ghost check then measures what the
-merge actually used, so a **clean** verdict means no remaining disagreement. On a synthetic handheld
-burst (7-20 px shake, a moving object, a 5-10x bright window), blocks more than 10% off the true scene
-went from 11.7% (plain merge) to 2.8% (aligned) to 0.8% (aligned and deghosted).
+merge actually used.
 
 ## Browser GUI
 
@@ -100,6 +97,5 @@ python scripts/hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir dat
 
 ## Notes
 
-- The HDR merge does no frame alignment, so handheld bursts ghost on moving content.
 - The `hdr` and `output` values in the HDR JSON (`"burst"`, `"companded"`) are this project's
   own labels. They have not been checked against sensorsim's `record.py`, which is not in this repo.

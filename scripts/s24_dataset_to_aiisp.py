@@ -22,9 +22,8 @@ or the folder name) written on it. If the lines name no files, pass --by-order.
 
 Labels: illuminant_cct = the LED setting from the text file; the phone's own estimate is kept as
 phone_illuminant_cct. awb_gains, illuminant_xy and ccm_cam_to_srgb stay the phone's estimates.
-The lowlight group keeps all colour labels as phone estimates (no known illuminant). Its HDR sample
-uses an exposure-weighted mean that keeps below-black noise (the hat-weighted merge would lift the
-blacks), without alignment or deghosting, which are unreliable on noise: hold the phone still.
+The lowlight group keeps all colour labels as phone estimates (no known illuminant). It uses the same
+noise-weighted merge as the others; if it is too dark to align, hold the phone still.
 """
 
 import argparse
@@ -134,19 +133,6 @@ def label(meta, group, cond):
         truth["illuminant_cct"] = "LED bulb CCT setting (Test conditions.txt); nominal, not measured"
 
 
-def lowlight_merge(frames, sat_frac):
-    """Radiance in longest-exposure units, weighted by exposure. Below-black samples are kept."""
-    e_ref = max(f["E"] for f in frames)
-    num = den = 0.0
-    for f in frames:
-        u = (f["mosaic"] - f["black"]) / np.maximum(f["white"] - f["black"], 1.0)
-        w = np.where(u < sat_frac, f["E"] / e_ref, 0.0)
-        num = num + w * u * (e_ref / f["E"])
-        den = den + w
-    ceil = e_ref / min(f["E"] for f in frames)
-    return np.where(den > 0, num / np.maximum(den, 1e-12), ceil).astype(np.float32)
-
-
 def save(path, meta):
     path.write_text(json.dumps(meta, indent=1, default=d2a._json_default))
 
@@ -187,21 +173,17 @@ def do_hdr(group, cond, scans, base_iso, base_src, out, a):
     b = hdr.block_size(frames[0]["mosaic"].shape[1])
     bc = b * int(np.ceil(hdr.MIN_CHECK_BLOCK / b))
     extra = {}
-    if not (a.no_align or cond["lowlight"]):
+    if not a.no_align:
         extra["alignment"] = {"anchor": frames[anchor]["path"].name,
                               "frames": hdr.align(frames, anchor, e_ref, a.sat_frac)}
     keep = dropped = None
-    if not (a.no_deghost or cond["lowlight"]):
+    if not a.no_deghost:
         keep, dropped, extra["deghost"] = hdr.deghost_masks(frames, anchor, e_ref, a.sat_frac,
                                                             a.ghost_threshold, bc)
     merged, ref, ceil, mstats, dom, no_frame = hdr.merge(frames, a.sat_frac, keep)
-    if cond["lowlight"]:
-        merged = lowlight_merge(frames, a.sat_frac)      # compand() keeps the negatives above the pedestal
-        extra["lowlight_merge"] = "exposure-weighted mean, below-black samples kept"
     codes, comp = hdr.compand(merged, ref, ceil, a.compand_bits)
-    check, dis, compared = hdr.artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc, keep)
-    if cond["lowlight"]:
-        check["verdict"] = "not reliable in low light"
+    check, dis, compared = hdr.artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc, keep,
+                                               extra.get("deghost", {}).get("dropped_fraction", 0.0))
     extra["artifact_check"] = check
 
     name = f"{re.sub(r'[^A-Za-z0-9_-]+', '-', group['key'])}_{'lowlight' if cond['lowlight'] else str(cond['cct']) + 'K'}_hdr"
@@ -247,9 +229,6 @@ def do_hdr(group, cond, scans, base_iso, base_src, out, a):
     meta["saturation_dn"] = meta["hdr_white_linear"]
     truth = meta["truth_source"]
     truth["ref_isp_rgb8"] = "Open Camera HDR output (JPEG), display-referred"
-    if cond["lowlight"]:
-        truth["hdr_method"] = extra["lowlight_merge"]
-        meta["hdr_burst"]["method"] = extra["lowlight_merge"]
     if "noise" in meta:
         truth["noise"] += "; describes one reference-frame sample, not the merged pixels"
     label(meta, group, cond)
@@ -305,6 +284,8 @@ def main():
     d2a.load_sensorsim(a.sensorsim)
     hdr.load_sensorsim(a.sensorsim)
     hdr.check_dng_to_aiisp()
+    if not hasattr(hdr, "noise_model"):
+        sys.exit("hdr_burst_to_aiisp.py next to this script is older than it needs; update it from the same branch")
     scans = {p: d2a.scan(p) for g in groups for p in g["dngs"]}
     if len({s["sensor_model"] for s in scans.values()}) != 1:
         sys.exit("more than one camera module in the dataset: "
