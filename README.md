@@ -47,6 +47,10 @@ merge actually used, so a **clean** verdict means no remaining disagreement. On 
 burst (7-20 px shake, a moving object, a 5-10x bright window), blocks more than 10% off the true scene
 went from 11.7% (plain merge) to 2.8% (aligned) to 0.8% (aligned and deghosted).
 
+The blend itself gives all four pixels of a Bayer quad the same weights, judged on the brightest pixel around. So
+all colours of a place come from the same frames, and sun glints that move between the shots do not turn into
+green, magenta and blue dots.
+
 ## Browser GUI
 
 A local web page for the same tools. It runs on Python 3 and works on Windows, macOS and Linux.
