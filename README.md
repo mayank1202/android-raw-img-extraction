@@ -13,43 +13,44 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 
+The merge weights each exposure by its expected noise (DNG `NoiseProfile`) and keeps below-black samples,
+so blacks are not lifted. The merged raw and its preview have **no white balance**: the preview looks green.
+
 ### Merge check thumbnail (`<name>_thumb.jpg`)
 
 Every HDR merge also writes a 2 x 2 contact sheet next to the `.raw` (needs Pillow; `--no-thumbnail` to skip):
 
 | | |
 |---|---|
-| **Longest frame alone**: what clipped without the merge | **HDR merge**: tone-mapped, AsShotNeutral white balance, camera RGB |
+| **Longest frame alone**, no white balance | **HDR merge**: tone-mapped, no white balance |
 | **Frame used**: which exposure each area comes from (seams sit on these borders) | **Ghost check**: red where frames disagree |
 
-The ghost check compares, on 8 x 8-pixel (or larger) blocks, every frame that is well exposed there (5% to
-`--sat-frac` of its range) with the merged value after exposure scaling. Motion, misalignment or a bad seam
-shows up as a relative difference above `--ghost-threshold` (default 10%); block averaging keeps sensor noise
-far below that. The verdict is **clean** when at most 0.5% of the compared blocks are flagged. It is printed,
-stored in the JSON under `hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI
-after a merge. 
+The ghost check compares block averages (8 x 8 pixels or larger) of every unclipped frame with the merge.
+Motion, misalignment or a bad seam shows up as a difference above `--ghost-threshold` (default 10%) plus the
+expected noise and black-level error. The verdict is **clean** when at most 0.5% of the compared blocks are
+flagged and no more than 5% of the image had a frame rejected. It is printed, stored in the JSON under
+`hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI after a merge.
+
 ### Alignment and deghosting
 
 Open Camera shoots the bracket one exposure after another, so hand shake and anything that moves
 would otherwise appear twice in the merge. Before merging:
 
 - **Alignment** registers each frame to the *anchor* (the frame with the most well-exposed pixels),
-  chained through neighbouring exposures so every pair shares a usable brightness range. It uses phase
-  correlation with sub-pixel accuracy (about 0.3 px on test bursts), then resamples each Bayer colour
-  plane, so the CFA pattern is kept for any shift. Translation only: no rotation or parallax.
+  chained through neighbouring exposures. Phase correlation finds the shift and least squares refines it.
+  Shifts under 0.25 px, or that do not improve the match, are not applied. Very dark bursts cannot be
+  aligned, so keep the phone still. Translation only: no rotation or parallax.
 - **Deghosting** compares every frame, block by block, with the anchor (or, where the anchor is clipped
-  or too dark, the nearest usable exposure). Where a frame disagrees by more than `--ghost-threshold`,
-  it is left out there (grown by one block and feathered), so moving content comes from one frame.
-  Those areas keep that one frame's noise and are shown **yellow** in the thumbnail.
+  the nearest unclipped exposure). Where a frame disagrees by more than `--ghost-threshold` plus noise,
+  it is left out there (grown by one block and feathered). Moving objects and light flicker both cause
+  this. Those areas are shown **yellow** in the thumbnail.
 
 `--no-align` (tripod shots) and `--no-deghost` switch them off. The ghost check then measures what the
-merge actually used, so a **clean** verdict means no remaining disagreement. On a synthetic handheld
-burst (7-20 px shake, a moving object, a 5-10x bright window), blocks more than 10% off the true scene
-went from 11.7% (plain merge) to 2.8% (aligned) to 0.8% (aligned and deghosted).
+merge actually used.
 
-The blend itself gives all four pixels of a Bayer quad the same weights, judged on the brightest pixel around. So
-all colours of a place come from the same frames, and sun glints that move between the shots do not turn into
-green, magenta and blue dots.
+The blend itself gives all four pixels of a Bayer quad the same weights, and a colour that clips nearby counts for
+all of them. So all colours of a place come from the same frames, and sun glints that move between the shots do
+not turn into green, magenta and blue dots.
 
 ## Browser GUI
 
@@ -67,6 +68,11 @@ Without `--open`, start the server and visit that address yourself.
   within 3 s) appear as a card with their EV spread. Click **Merge now**.
 - **It suggests the tool:** the right panel says which tool fits the selection and why, and the
   plan line says exactly what will be written where before you press **Run**.
+- **Training JSON:** set *JSON type* to `training` on **HDR burst merge**, or convert a whole capture folder
+  with **Training dataset**. The light's CCT comes from the *Light CCT* field or from `Test conditions.txt`
+  (one line per capture, such as `IMG_20261221_083701 3500K HomeDepot_LED`); without either, the phone's
+  estimate is used. `illuminant_cct_source` in the JSON says which, and `phone_illuminant_cct` always keeps
+  the phone's value. The JSON also holds every readable DNG and EXIF tag, except the GPS position.
 - **Every option is explained**, with rarely used ones under *Advanced*. Your options, folder and
   recent folders are remembered.
 - **Results:** live log, plain-language hints when a run fails, output files marked *new*, quick
@@ -93,6 +99,8 @@ python scripts/extract_bayer.py DCIM/OpenCamera -r --out-dir out/raw
 python scripts/decompand.py --meta out/raw/photo_meta.json --output-bitdepth 8 --gamma 2.2
 python scripts/dng_to_aiisp.py --mode training DCIM/OpenCamera --out-dir data/s24/train
 python scripts/hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
+python scripts/hdr_burst_to_aiisp.py --mode training --cct 4100 IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
+python scripts/s24_dataset_to_aiisp.py DCIM/OpenCamera --out-dir data/s24/train
 ```
 
 `hdr_burst_to_aiisp.py` needs `dng_to_aiisp.py` in the same folder as the script. Run
@@ -100,6 +108,5 @@ python scripts/hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir dat
 
 ## Notes
 
-- The HDR merge does no frame alignment, so handheld bursts ghost on moving content.
 - The `hdr` and `output` values in the HDR JSON (`"burst"`, `"companded"`) are this project's
   own labels. They have not been checked against sensorsim's `record.py`, which is not in this repo.

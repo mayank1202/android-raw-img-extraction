@@ -112,6 +112,21 @@ def safe_name(value, name):
     return value
 
 
+def light_args(params):
+    """Scene-light options shared by the training modes."""
+    argv = []
+    if str(params.get("cct") or "").strip():
+        argv += ["--cct", str(as_float(params["cct"], "light CCT", 1000, 25000))]
+    light = str(params.get("light") or "").strip()
+    if light:
+        if len(light) > 80 or light.startswith("-") or not light.isprintable():
+            raise BadRequest("light source: up to 80 characters, not starting with '-'")
+        argv += ["--light", light]
+    if optional_path(params.get("conditions")):
+        argv += ["--conditions", existing([params["conditions"].strip()], "conditions file")[0]]
+    return argv
+
+
 # ---------------------------------------------------------------- command builders
 def build_command(tool, params):
     """Return (argv, folder_to_list_afterwards). Every option is validated; no shell is used."""
@@ -156,6 +171,8 @@ def build_command(tool, params):
             argv += ["--base-iso", str(as_float(params["base_iso"], "base ISO", 1, 1e6))]
         if params.get("no_ref_array"):
             argv.append("--no-ref-array")
+        if params.get("mode", "training") == "training":
+            argv += light_args(params)
         return argv, out or _folder_of(files[0])
 
     if tool == "hdr":
@@ -170,6 +187,14 @@ def build_command(tool, params):
         argv += ["--compand-bits", str(as_int(params.get("compand_bits", 12), "compand bits", 8, 16)),
                  "--sat-frac", str(as_float(params.get("sat_frac", 0.97), "saturation fraction", 0.5, 1.0))]
         argv += ["--ghost-threshold", str(as_float(params.get("ghost_threshold", 0.1), "ghost threshold", 0.01, 1.0))]
+        mode = choice(params.get("mode", "training"), {"training", "inference"}, "mode")
+        argv += ["--mode", mode]
+        if str(params.get("base_iso") or "").strip():
+            argv += ["--base-iso", str(as_float(params["base_iso"], "base ISO", 1, 1e6))]
+        if mode == "training":
+            argv += light_args(params)
+            if optional_path(params.get("hdr_jpeg")):
+                argv += ["--hdr-jpeg", existing([params["hdr_jpeg"].strip()], "HDR JPEG")[0]]
         if params.get("no_thumbnail"):
             argv.append("--no-thumbnail")
         if params.get("no_align"):
@@ -179,6 +204,27 @@ def build_command(tool, params):
         if optional_path(params.get("sensorsim")):
             argv += ["--sensorsim", optional_path(params["sensorsim"])]
         return argv, out
+
+    if tool == "dataset":
+        root = Path(existing([params.get("dataset")] if params.get("dataset") else [], "dataset folder")[0])
+        if not root.is_dir():
+            raise BadRequest("dataset: choose a folder")
+        argv = [py, str(SCRIPTS / "s24_dataset_to_aiisp.py"), str(root)]
+        if optional_path(params.get("conditions")):
+            argv += ["--conditions", existing([params["conditions"].strip()], "conditions file")[0]]
+        if params.get("by_order"):
+            argv.append("--by-order")
+        if params.get("info"):
+            return argv + ["--list"], None
+        out = Path(optional_path(params.get("out_dir")) or root.with_name(root.name + "_train"))
+        if out == root or root in out.parents:
+            raise BadRequest("output folder: choose one outside the dataset folder")
+        argv += ["--out-dir", str(out)]
+        if str(params.get("base_iso") or "").strip():
+            argv += ["--base-iso", str(as_float(params["base_iso"], "base ISO", 1, 1e6))]
+        if optional_path(params.get("sensorsim")):
+            argv += ["--sensorsim", optional_path(params["sensorsim"])]
+        return argv, str(out)
 
     if tool == "decompand":
         meta = existing([params.get("meta")] if params.get("meta") else [], "metadata JSON")[0]
@@ -410,7 +456,11 @@ def list_outputs(folder, since=None):
         return []
     out = []
     try:
-        for c in sorted(Path(folder).iterdir(), key=lambda c: c.name.lower()):
+        root = Path(folder)
+        found = list(root.iterdir())
+        if (root / "dataset.json").is_file():          # a training dataset: samples are one level down
+            found += [c for sub in ("hdr", "frames") if (root / sub).is_dir() for c in (root / sub).iterdir()]
+        for c in sorted(found, key=lambda c: c.name.lower()):
             if c.is_file():
                 e = file_entry(c)
                 e["new"] = bool(since and e["mtime"] >= since - 1)

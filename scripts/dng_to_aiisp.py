@@ -22,6 +22,11 @@ The two output kinds follow sensorsim's `generate.py --mode` (efficient-isp, bra
                           when it covers exactly the same pixels as the raw
       <name>_ref.jpg      the phone's JPEG, byte-for-byte copy
 
+  Scene light (training): illuminant_cct is the light's known colour temperature when there is one, from
+  --cct or from "Test conditions.txt" next to the DNG (a line such as "IMG_20261221_083701 3500K LED"),
+  otherwise the phone's estimate. illuminant_cct_source says which; phone_illuminant_cct always holds the
+  phone's own estimate. dng.tags holds every readable DNG/EXIF tag except GPS position.
+
   Both modes append one line per capture to <out-dir>/manifest.jsonl (inference: names only).
 
 Phone-ISP values are the phone's ESTIMATES (its AWB, its tone mapping), not physical truth. The JPEG is
@@ -49,6 +54,7 @@ import hashlib
 import json
 import mmap
 import os
+import re
 import shutil
 import struct
 import sys
@@ -606,18 +612,43 @@ def find_jpeg(dng, jpeg_dir=None):
     return None
 
 
+def jpeg_exif(im):
+    """Readable EXIF of an open PIL image, by name; GPS and binary blobs left out."""
+    ex = im.getexif()
+    out = {}
+    for d in (dict(ex), dict(ex.get_ifd(34665))):
+        for tag, v in d.items():
+            if tag in _POINTER_TAGS or tag in _BULK_TAGS or isinstance(v, (bytes, dict)):
+                continue
+            if isinstance(v, tuple):
+                v = [x if isinstance(x, (int, str)) else _finite(x) for x in v]
+            elif not isinstance(v, (int, str)):
+                v = _finite(v)
+            out[TAG_NAMES.get(tag, f"Tag{tag}")] = v
+    return out
+
+
+def _finite(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return v if np.isfinite(v) else None
+
+
 def jpeg_to_sensor(jpg, dng_orient):
     """Decode the JPEG and turn its pixels to the raw's (sensor) orientation.
     displayed = T_jpegexif(stored jpeg) = T_dng(raw)  =>  raw-oriented = T_dng^-1(T_jpegexif(stored))."""
     from PIL import Image
     with Image.open(jpg) as im:
         jo = int(im.getexif().get(274, 1) or 1)
+        exif = jpeg_exif(im)
         a = np.asarray(im.convert("RGB"))
     jo = jo if jo in _ORIENT else 1
     do = dng_orient if dng_orient in _ORIENT else 1
     out = _ORIENT[_INVERSE[do]](_ORIENT[jo](a))
     return np.ascontiguousarray(out), {"jpeg_exif_orientation": jo, "dng_orientation": do,
-                                       "stored_wh": [a.shape[1], a.shape[0]]}
+                                       "stored_wh": [a.shape[1], a.shape[0]], "exif": exif}
 
 
 # ----------------------------------------------------------------------------------------
@@ -710,6 +741,107 @@ def to_meta(rec):
         "digital_gain": rec["exposure"]["digital_gain"], "temperature_c": None,
         "sensor_model": rec["sensor"]["model"], "record_type": rec["record_type"],
     }
+
+
+# ----------------------------------------------------------------------------------------
+# Scene light: known colour temperature from the user or from "Test conditions.txt"
+# ----------------------------------------------------------------------------------------
+CONDITIONS_NAME = "test conditions.txt"
+COLOUR_KEYS = ("awb_white_raw", "awb_gains", "illuminant_xy", "illuminant_cct", "ccm_cam_to_srgb")
+STAMP = re.compile(r"\d{8}_\d{6}")
+
+
+def parse_conditions(path):
+    """One dict per line that holds "<n>K" or lowlight / off / dark."""
+    path = Path(path)
+    data = path.read_bytes()
+    text = data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace")
+    out = []
+    for line in text.splitlines():
+        k = re.search(r"(?<!\d)(\d{4,5})\s*K\b", line, re.I)
+        low = re.search(r"\b(low[ _-]?light|off|dark)\b", line, re.I)
+        if k and low:
+            raise ValueError(f"{path.name}: line says both a CCT and lowlight: {line!r}")
+        if k or low:
+            out.append({"line": line.strip(), "cct": int(k.group(1)) if k else None, "lowlight": bool(low),
+                        "light": line[k.end():].strip(" ,;:-") if k else "", "source": path.name})
+    return out
+
+
+def names_capture(line, stamp, folder_name=None):
+    """True when a conditions line names this capture: its timestamp, the hhmmss part, or its folder."""
+    tokens = ([stamp, stamp[-6:]] if stamp else []) + ([folder_name] if folder_name else [])
+    return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", line) for t in tokens)
+
+
+def find_condition(dng, cct=None, light=None, conditions=None):
+    """The scene light of one capture, or None if unknown. --cct / --light win over the conditions file."""
+    dng = Path(dng)
+    cond = None
+    if conditions:
+        cpath = Path(conditions)
+    else:
+        cpath = next((p for p in dng.parent.iterdir() if p.name.lower() == CONDITIONS_NAME), None)
+    if cpath:
+        m = STAMP.search(dng.name)
+        hits = [c for c in parse_conditions(cpath) if names_capture(c["line"], m.group(0) if m else None)]
+        if len(hits) == 1:
+            cond = hits[0]
+        else:
+            print(f"  WARNING: {len(hits)} lines of {cpath.name} name {dng.name}; none used", file=sys.stderr)
+    if cct:
+        cond = {"line": None, "cct": float(cct), "lowlight": False, "source": "entered by the user",
+                "light": light or (cond["light"] if cond else "")}
+    elif light:
+        cond = {**(cond or {"line": None, "cct": None, "lowlight": False, "source": "entered by the user"}),
+                "light": light}
+    return cond
+
+
+def describe_cct(meta):
+    v = meta.get("illuminant_cct")
+    if v is None:
+        return "CCT unknown (the DNG has no colour data; enter it with --cct)"
+    phone = meta.get("phone_illuminant_cct")
+    return f"CCT {v:.0f}K ({meta['illuminant_cct_source']}" + (
+        f"; phone estimate {phone:.0f}K)" if phone and meta["illuminant_cct_source"] != "phone estimate" else ")")
+
+
+def label_light(meta, cond, group=None):
+    """Put the scene light into a training sidecar, in place."""
+    truth = meta.setdefault("truth_source", {})
+    if "illuminant_cct" in meta:
+        meta["phone_illuminant_cct"] = meta["illuminant_cct"]
+        meta["illuminant_cct_source"] = "phone estimate"
+        truth["phone_illuminant_cct"] = truth.get("illuminant_cct")
+    if not cond:
+        return
+    extra = {"lowlight": cond["lowlight"], "led_cct_setting_k": cond["cct"], "light_source": cond["light"] or None,
+             "conditions_line": cond["line"], "source": cond["source"]}
+    if group:
+        extra["group"] = group
+    meta["capture_conditions"] = extra
+    meta["capture_record"].setdefault("extensions", {})["capture_conditions"] = extra
+    if cond["lowlight"]:
+        for k in COLOUR_KEYS:
+            if k in meta:
+                truth[k] = f"{truth.get(k, 'phone estimate')}; low light, no reference illuminant"
+    if cond["cct"]:
+        meta["illuminant_cct"] = float(cond["cct"])
+        meta["illuminant_cct_source"] = f"light setting, {cond['source']}"
+        truth["illuminant_cct"] = f"colour temperature setting of the light ({cond['source']}); nominal, not measured"
+
+
+def all_tags(info):
+    """Every readable tag of the DNG, by name. GPS position is left out; bulk data is summarised."""
+    t, d = info["tiff"], info["raw_ifd"]
+    out = {"ifd0": t.dump(t.ifd0)}
+    if d is not t.ifd0:
+        out["raw_ifd"] = t.dump(d)
+    if t.exif:
+        out["exif"] = t.dump(t.exif)
+    out["gps_omitted"] = bool(t.gps)
+    return out
 
 
 def build_training_sidecar(rec, info, scan_info, ref_info):
@@ -817,6 +949,7 @@ def build_training_sidecar(rec, info, scan_info, ref_info):
         "crop": {"mode": info["crop_mode"], "box_in_raw_yxhw": list(info["crop_yxhw"]),
                  "raw_hw": list(info["full_hw"]), "active_area_tlbr": list(info["active_tlbr"]),
                  "default_crop_yxhw": info["default_crop_yxhw"]},
+        "tags": all_tags(info),
     }
     meta["truth_source"] = truth
     meta["format"] = {
@@ -866,7 +999,7 @@ def validate_record(rec):
 # Driver
 # ----------------------------------------------------------------------------------------
 def process(path, out_dir, mode, scan_info, base_iso, base_iso_source, crop="auto", jpeg_dir=None,
-            ref_array=True):
+            ref_array=True, cond=None, group=None):
     path = Path(path)
     out_dir = Path(out_dir) if out_dir else path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -924,14 +1057,16 @@ def process(path, out_dir, mode, scan_info, base_iso, base_iso_source, crop="aut
         if lsc is not None:
             gt["lsc_gain"] = lsc
         meta = build_training_sidecar(rec0, info, scan_info, ref_info)
+        label_light(meta, cond, group)
         (out_dir / (name + ".json")).write_text(json.dumps(meta, indent=1, default=_json_default))
         if gt:
             np.savez_compressed(out_dir / (name + "_gt.npz"), **gt)
         man = {"name": name, "source": path.name, "iso": scan_info["iso"], "exposure_s": e["time_s"],
                "analog_gain": e["analog_gain"], "cct": meta.get("illuminant_cct"),
+               "cct_source": meta.get("illuminant_cct_source"),
                "reference": ref_info["file"] if ref_info else None,
                "reference_aligned": ref_info["aligned_with_raw"] if ref_info else None}
-        extra = (f"  cct={meta.get('illuminant_cct', 0):.0f}K  ref="
+        extra = (f"  {describe_cct(meta)}  ref="
                  f"{'aligned' if ref_info and ref_info['aligned_with_raw'] else 'file only' if ref_info else 'none'}"
                  f"  lsc={'yes' if lsc is not None else 'no'}  noise={'yes' if 'noise' in meta else 'no'}")
     with open(out_dir / "manifest.jsonl", "a") as f:
@@ -1003,6 +1138,9 @@ def main():
                          "inference -> active area")
     ap.add_argument("--base-iso", type=float,
                     help="ISO of analog gain 1 (default: lowest ISO among the inputs of the same sensor model)")
+    ap.add_argument("--cct", type=float, help="training: known colour temperature of the scene light, in K")
+    ap.add_argument("--light", help="training: name of the light source")
+    ap.add_argument("--conditions", help="training: conditions file (default: 'Test conditions.txt' next to each DNG)")
     ap.add_argument("--no-ref-array", action="store_true",
                     help="do not store the decoded JPEG in _gt.npz (keep only the _ref.jpg copy)")
     ap.add_argument("--sensorsim", help="path to efficient-isp/sensorsim, to validate records with sensim.record")
@@ -1048,7 +1186,8 @@ def main():
                    "input DNGs of this sensor model")
             process(f, Path(a.out_dir) / rel if a.out_dir else None, a.mode, s, b, src,
                     "active" if (a.crop == "auto" and a.mode == "inference") else a.crop,
-                    a.jpeg_dir, not a.no_ref_array)
+                    a.jpeg_dir, not a.no_ref_array,
+                    find_condition(f, a.cct, a.light, a.conditions) if a.mode == "training" else None)
             done += 1
         except Exception as ex:
             bad += 1
