@@ -48,6 +48,10 @@ would otherwise appear twice in the merge. Before merging:
 `--no-align` (tripod shots) and `--no-deghost` switch them off. The ghost check then measures what the
 merge actually used.
 
+The blend itself gives all four pixels of a Bayer quad the same weights, and a colour that clips nearby counts for
+all of them. So all colours of a place come from the same frames, and sun glints that move between the shots do
+not turn into green, magenta and blue dots.
+
 ## Browser GUI
 
 A local web page for the same tools. It runs on Python 3 and works on Windows, macOS and Linux.

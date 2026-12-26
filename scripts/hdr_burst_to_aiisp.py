@@ -48,10 +48,12 @@ Method
      differs by more than --ghost-threshold plus the expected noise (4 sigma) and black-level error is
      dropped there (grown by one block, feathered). Moving content and light flicker both cause this.
   6. Weighted merge: w_i = 1 / var(x_i), var(u) = S u + O from the DNG NoiseProfile (scaled from ISO if
-     absent). The signal in the weight is a local same-colour mean, not the pixel's own noisy value, so
-     noise does not bias the result, and below-black samples are kept, so blacks are not lifted.
-     Clipped samples get no weight; weights fade out as the local mean nears clipping. Where nothing is
-     usable the brightest sample is kept (a clipped sample is a lower bound). HDR ceiling = E_ref / E_shortest.
+     absent). The signal in the weight is a local mean, not the pixel's own noisy value, so noise does
+     not bias the result, and below-black samples are kept, so blacks are not lifted. Weights fade out as
+     the local mean nears clipping; clipped samples get none. All four pixels of a Bayer quad share one
+     weight, and a colour that clips in the 3 x 3 quads around counts for all, so moving glints do not
+     turn into coloured dots. Where nothing is usable the brightest sample is kept (a clipped sample is a
+     lower bound). HDR ceiling = E_ref / E_shortest.
   7. Compand into the reference frame's DN units, pedestal included (efficient-isp convention):
          P = black * 2^(bits - adc_bits)        pedestal of a companded frame scales with its depth
          L = P + x * (white - black)            black added BEFORE companding -> black_domain "lin"
@@ -79,8 +81,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dng_to_aiisp as d2a  # noqa: E402  same folder: DNG reader, metadata, record, validation
 
 HDR_METHOD = ("inverse-variance merge of relative radiance (x = u * E_ref / E_i, var(u) = S * u + O, signal from "
-              "a local same-colour mean); reference = longest exposure; saturated samples excluded, "
-              "below-black samples kept")
+              "a local mean, one weight per Bayer quad); reference = longest exposure; quads next to saturated "
+              "samples excluded, below-black samples kept")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
 REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup",
@@ -443,6 +445,37 @@ def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
     return maps, dropped.any(0), stats
 
 
+def _quads(a, op):
+    """Combine the four pixels of every Bayer quad: (H, W) -> (H/2, W/2), odd sizes padded."""
+    h, w = a.shape
+    p = np.pad(a, ((0, h % 2), (0, w % 2)), mode="edge")
+    return op(op(p[0::2, 0::2], p[0::2, 1::2]), op(p[1::2, 0::2], p[1::2, 1::2]))
+
+
+def _grow3(a):
+    """Largest value of the 3 x 3 neighbourhood."""
+    e = np.pad(a, 1, mode="edge")
+    e = np.maximum(np.maximum(e[:-2], e[1:-1]), e[2:])
+    return np.maximum(np.maximum(e[:, :-2], e[:, 1:-1]), e[:, 2:])
+
+
+def _quad_weight(u, mean, usable, f, gain, sat_frac, fade):
+    """Weight of one frame, the same for all four pixels of a Bayer quad and without steps between quads.
+    A frame is left out for all colours where one colour of the 3 x 3 quads around is unusable (clipped)
+    or near clipping. Chosen pixel by pixel, a glint that moves between the frames gets its green from one
+    moment and its red and blue from another: green, magenta and blue dots."""
+    S, O = f["noise"]
+    m = _quads(mean, np.add) / 4
+    wt = 1.0 / (gain ** 2 * (np.float32(S) * np.clip(m, 0.0, 1.0) + np.float32(O)))
+    if fade:                                                      # fade out before noise reaches the clip point
+        t = np.clip((0.92 * sat_frac - _grow3(_quads(mean, np.maximum))) / (0.17 * sat_frac), 0.0, 1.0)
+        wt = wt * (t * t * (3.0 - 2.0 * t))
+    wt = np.where(_grow3(_quads((~usable).astype(np.float32), np.maximum)) > 0, 0.0, wt)
+    # one quad of smoothing: the unusable area was grown by one quad, so no clipped pixel gets weight
+    wt = np.repeat(np.repeat(_box3(wt), 2, axis=0), 2, axis=1)
+    return wt[:u.shape[0], :u.shape[1]].astype(np.float32)
+
+
 def merge(frames, sat_frac, keep=None):
     """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats, dominant frame
     index per pixel, mask of pixels without any usable frame). keep: per-frame per-pixel weights (deghost).
@@ -463,17 +496,12 @@ def merge(frames, sat_frac, keep=None):
         gain = np.float32(e_ref / f["E"])
         x = u * gain
         mean = _local_mean(u)
-        S, O = f["noise"]
-        wt = 1.0 / (gain ** 2 * (np.float32(S) * np.clip(mean, 0.0, 1.0) + np.float32(O)))
-        if f is not short:                                        # fade out before noise reaches the clip point
-            t = np.clip((0.92 * sat_frac - mean) / (0.17 * sat_frac), 0.0, 1.0)
-            wt = wt * (t * t * (3.0 - 2.0 * t))
-        wt = np.where((u < sat_frac) & f.get("cover", True), wt, 0.0).astype(np.float32)
+        wt = _quad_weight(u, mean, (u < sat_frac) & f.get("cover", True), f, gain, sat_frac, f is not short)
         bound = np.where(f.get("inside", True), np.maximum(bound, x), bound)
         num0 += wt * x
         den0 += wt
         if keep is not None:
-            wt = wt * keep[k]
+            wt = wt * np.repeat(np.repeat(keep[k][0::2, 0::2], 2, axis=0), 2, axis=1)[:u.shape[0], :u.shape[1]]
         num += wt * x
         den += wt
         better = wt > best
