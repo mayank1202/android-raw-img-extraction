@@ -42,9 +42,11 @@ Method
      reference: the anchor where it is well exposed, otherwise the usable frame nearest to it in
      exposure. A frame that differs by more than --ghost-threshold is dropped there (dropped area
      grown by one block and feathered), so moving content comes from one frame only.
-  6. Weighted merge per pixel: w_i = (1 - |2 u_i - 1|) * E_i / E_ref, zero for u_i >= --sat-frac
-     (saturated), x = sum(w x) / sum(w). Where deghosting left no frame, the plain merge is used;
-     where no frame is usable at all, the shortest frame. HDR ceiling = E_ref / E_shortest.
+  6. Weighted merge: w_i = (1 - |2 u_i - 1|) * E_i / E_ref, zero for u_i >= --sat-frac (saturated),
+     x = sum(w x) / sum(w). u_i in the weight is the brightest pixel of the 3 x 3 Bayer quads around,
+     so all colours of a place come from the same frames (no coloured dots on moving glints). Where
+     deghosting left no frame, the plain merge is used; where no frame is usable at all, the shortest
+     frame. HDR ceiling = E_ref / E_shortest.
   7. Compand into the reference frame's DN units, pedestal included (efficient-isp convention):
          P = black * 2^(bits - adc_bits)        pedestal of a companded frame scales with its depth
          L = P + x * (white - black)            black added BEFORE companding -> black_domain "lin"
@@ -70,7 +72,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dng_to_aiisp as d2a  # noqa: E402  same folder: DNG reader, metadata, record, validation
 
 HDR_METHOD = ("hat-weighted merge of relative radiance (x = u * E_ref / E_i, w = hat(u) * E_i / E_ref); "
-              "reference = longest exposure; saturated samples excluded")
+              "reference = longest exposure; saturated samples excluded; one weight per Bayer quad, from the "
+              "brightest pixel of the 3 x 3 quads around")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
 REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup")
@@ -354,6 +357,22 @@ def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
     return maps, dropped.any(0), stats
 
 
+def _quad_weight(u, sat_frac):
+    """Hat weight of one frame, the same for all four pixels of a Bayer quad and without steps between
+    quads. Judged on the brightest pixel of the 3 x 3 quads around: if one colour is saturated there,
+    the frame is left out for all colours. Chosen pixel by pixel, a glint that moves between the frames
+    gets its green from one moment and its red and blue from another: green, magenta and blue dots."""
+    h, w = u.shape
+    p = np.pad(u, ((0, h % 2), (0, w % 2)), mode="edge")
+    q = np.maximum(np.maximum(p[0::2, 0::2], p[0::2, 1::2]), np.maximum(p[1::2, 0::2], p[1::2, 1::2]))
+    e = np.pad(q, 1, mode="edge")
+    e = np.maximum(np.maximum(e[:-2], e[1:-1]), e[2:])
+    q = np.maximum(np.maximum(e[:, :-2], e[:, 1:-1]), e[:, 2:])
+    hat = np.where(q < sat_frac, 1.0 - np.abs(2.0 * q - 1.0), 0.0).astype(np.float32)
+    # one quad of smoothing: the saturated area was grown by one quad, so no saturated pixel gets weight
+    return np.repeat(np.repeat(_box3(hat), 2, axis=0), 2, axis=1)[:h, :w].astype(np.float32)
+
+
 def merge(frames, sat_frac, keep=None):
     """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats, dominant frame
     index per pixel, mask of pixels without any usable frame). keep: per-frame per-pixel weights (deghost)."""
@@ -371,12 +390,11 @@ def merge(frames, sat_frac, keep=None):
     for k, f in enumerate(frames):
         u = _u(f)
         x = u * np.float32(e_ref / f["E"])
-        hat = np.where(u < sat_frac, 1.0 - np.abs(2.0 * u - 1.0), 0.0).astype(np.float32)
-        wt = hat * np.float32(f["E"] / e_ref) * f.get("cover", True)
+        wt = _quad_weight(u, sat_frac) * np.float32(f["E"] / e_ref) * f.get("cover", True)
         num0 += wt * x
         den0 += wt
-        if keep is not None:
-            wt = wt * keep[k]
+        if keep is not None:                                    # one value per quad here as well
+            wt = wt * np.repeat(np.repeat(keep[k][0::2, 0::2], 2, axis=0), 2, axis=1)[:u.shape[0], :u.shape[1]]
         num += wt * x
         den += wt
         better = wt > best
