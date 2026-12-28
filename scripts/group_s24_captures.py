@@ -30,8 +30,8 @@ least --min-ev stops across the bracket, and the same shutter/ISO in each DNG an
 
 Files are copied unless --move or --link is given. The output folder may already hold files: new ones are
 added and nothing is overwritten. A file that is already there with the same content is skipped; one with
-the same name but different content is left alone and reported. If an index exists, the new one is numbered
-(groups_2.json, groups_2.csv).
+the same name but different content is left alone and reported. groups.json and groups.csv are extended:
+existing entries stay, and each file is listed once.
 """
 
 import argparse
@@ -45,6 +45,7 @@ import shutil
 import struct
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -339,15 +340,88 @@ def transfer(src, dst, mode):
             src.unlink()
 
 
-def index_paths(out):
-    """First free groups[_N].json / .csv pair."""
-    n = 1
-    while True:
-        tail = "" if n == 1 else f"_{n}"
-        pair = out / f"groups{tail}.json", out / f"groups{tail}.csv"
-        if not any(os.path.lexists(p) for p in pair):
-            return pair
-        n += 1
+CSV_COLUMNS = ["file", "lens", "lens_folder", "kind", "capture", "complete", "ev_vs_longest", "role"]
+
+
+def load_index(out):
+    """Existing groups.json / groups.csv content. Stops the run if they cannot be extended safely."""
+    index, columns, listed, newline = {"runs": [], "groups": []}, CSV_COLUMNS, set(), True
+    jp, cp = out / "groups.json", out / "groups.csv"
+    try:
+        if jp.exists():
+            index = json.loads(jp.read_text(encoding="utf-8"))
+            if not all(isinstance(g["files"], list) and g["capture"] and g["lens_folder"] for g in index["groups"]):
+                raise ValueError("unexpected content")
+            index.setdefault("runs", [])
+            with open(jp, "a"):                    # writable?
+                pass
+        if cp.exists() and cp.stat().st_size:
+            with open(cp, newline="", encoding="utf-8-sig") as fh:
+                rd = csv.DictReader(fh)
+                columns = rd.fieldnames
+                if not {"file", "capture"} <= set(columns or []):
+                    raise ValueError("unexpected columns (was it saved with another separator?)")
+                listed = {row["file"] for row in rd}
+            with open(cp, "rb+") as fh:
+                fh.seek(-1, os.SEEK_END)
+                newline = fh.read(1) in b"\r\n"
+    except PermissionError as ex:
+        sys.exit(f"cannot write {ex.filename}; is it open in Excel? Close it and run again. Nothing was changed.")
+    except (ValueError, KeyError, TypeError, AttributeError) as ex:
+        sys.exit(f"the existing groups.json / groups.csv in {out} cannot be extended ({type(ex).__name__}: {ex}).\n"
+                 "Move or rename it and run again. Nothing was changed.")
+    return {"json": index, "columns": columns, "listed": listed, "newline": newline}
+
+
+def update_index(out, old, groups, a, mode, added):
+    """Add the files that are now in the output folder. Returns the number of new CSV rows."""
+    index, changed = old["json"], False
+    by_key = {(g["lens_folder"], g["capture"], g.get("kind"), g.get("complete")): g for g in index["groups"]}
+    for row, g in zip(report_rows(groups), groups):
+        here = [f for f in g["members"] if f["status"] == "present"]
+        if not here:
+            continue
+        row["files"] = [f["target"].as_posix() for f in here]
+        row["sources"] = [str(f["path"].resolve()) for f in here]
+        entry = by_key.get((row["lens_folder"], row["capture"], row["kind"], row["complete"]))
+        if entry is None:
+            index["groups"].append(row)
+            changed = True
+        elif set(row["files"]) - set(entry["files"]):
+            sources = entry.get("sources") or [None] * len(entry["files"])
+            for name, src in zip(row["files"], row["sources"]):
+                if name not in entry["files"]:
+                    entry["files"].append(name)
+                    sources.append(src)
+            entry.update({k: v for k, v in row.items() if k not in ("files", "sources")}, sources=sources)
+            changed = True
+    if changed:
+        index["runs"].append({"time": datetime.now().isoformat(timespec="seconds"), "input": str(a.input.resolve()),
+                              "mode": mode, "files_added": added})
+        part = out / f"groups.json.{os.getpid()}.part"
+        part.write_text(json.dumps(index, indent=1), encoding="utf-8")
+        os.replace(part, out / "groups.json")
+
+    rows = []
+    for g in groups:
+        for f in g["members"]:
+            name = f["target"].as_posix()
+            if f["status"] == "present" and name not in old["listed"]:
+                role = f["tag"] or ("" if f["frame"] is None else f"exposure {f['frame']}")
+                rows.append(dict(zip(CSV_COLUMNS, [
+                    name, g["lens"], g["lens_dir"], g["kind"], g["name"], not g["problems"],
+                    "" if f["tag"] else g["ev"].get(f["frame"], ""), role])))
+    if rows:
+        path = out / "groups.csv"
+        fresh = not path.exists() or not path.stat().st_size
+        with open(path, "a", newline="", encoding="utf-8") as fh:
+            if not old["newline"]:
+                fh.write("\r\n")
+            w = csv.DictWriter(fh, old["columns"], restval="", extrasaction="ignore")
+            if fresh:
+                w.writeheader()
+            w.writerows(rows)
+    return len(rows)
 
 
 def report_rows(groups):
@@ -462,41 +536,32 @@ def main():
              if not g["problems"] and (out / g["lens_dir"] / "incomplete" / g["name"]).exists()]
     if stale:
         print("\nnow complete, but an earlier run left a copy in incomplete/ that you can delete: " + ", ".join(stale))
-    todo = [(f["path"], f["target"]) for f in state["new"]]
-    if not todo:
-        print("\nnothing new to write")
-        sys.exit(1 if state["conflict"] else 0)
+    todo = state["new"]
     if mode == "copy":
-        need = sum(p.stat().st_size for p, _ in todo)
+        need = sum(f["path"].stat().st_size for f in todo)
         probe = out
         while not probe.exists():
             probe = probe.parent
         if need > shutil.disk_usage(probe).free:
             sys.exit(f"not enough disk space: {need / 1e9:.1f} GB needed; try --link or --move")
-    out.mkdir(parents=True, exist_ok=True)
-    rows = report_rows(groups)                     # written first, so an interrupted run can be traced
-    for r, g in zip(rows, groups):
-        r["sources"] = [str(f["path"].resolve()) for f in g["members"]]
-        r["status"] = [f["status"] for f in g["members"]]
-    json_path, csv_path = index_paths(out)
-    json_path.write_text(json.dumps({"input": str(a.input.resolve()), "mode": mode, "groups": rows},
-                                    indent=1), encoding="utf-8")
-    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["file", "lens", "lens_folder", "kind", "capture", "complete", "ev_vs_longest", "role", "status"])
-        for g in groups:
-            for f in g["members"]:
-                role = f["tag"] or ("" if f["frame"] is None else f"exposure {f['frame']}")
-                w.writerow([f["target"].as_posix(), g["lens"], g["lens_dir"], g["kind"], g["name"],
-                            not g["problems"], "" if f["tag"] else g["ev"].get(f["frame"], ""), role, f["status"]])
-    for src, rel in todo:
-        try:
-            transfer(src, out / rel, mode)
-        except OSError as ex:
-            sys.exit(f"stopped at {src}: {ex}" + ("\n--link needs the output on the same drive as the input"
-                                                  if mode == "link" else ""))
+    index = load_index(out)
+    if todo or state["present"]:
+        out.mkdir(parents=True, exist_ok=True)
+    added = 0
+    try:
+        for f in todo:
+            try:
+                transfer(f["path"], out / f["target"], mode)
+            except OSError as ex:
+                sys.exit(f"stopped at {f['path']}: {ex}" + ("\n--link needs the output on the same drive as the input"
+                                                            if mode == "link" else ""))
+            f["status"] = "present"
+            added += 1
+    finally:                                       # an interrupted run still indexes what it wrote
+        rows = update_index(out, index, groups, a, mode, added)
     done = {"move": "moved", "link": "linked", "copy": "copied"}[mode]
-    print(f"\n{done} {len(todo)} files -> {a.out_dir}  (index: {json_path.name}, {csv_path.name})")
+    print(f"\n{done} {added} files -> {a.out_dir}" if added else "\nnothing new to write")
+    print(f"index: {rows} files added to groups.csv and groups.json" if rows else "index: already up to date")
     sys.exit(1 if state["conflict"] else 0)
 
 
