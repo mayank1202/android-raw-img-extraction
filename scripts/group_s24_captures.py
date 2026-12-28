@@ -28,11 +28,15 @@ A second shot within the same second gets an extra counter ("_0_1", "_HDR_1", or
 as a separate capture. The metadata then has to agree: one lens per capture, an exposure spread of at
 least --min-ev stops across the bracket, and the same shutter/ISO in each DNG and its JPEG.
 
-Files are copied unless --move or --link is given. Existing files are never overwritten.
+Files are copied unless --move or --link is given. The output folder may already hold files: new ones are
+added and nothing is overwritten. A file that is already there with the same content is skipped; one with
+the same name but different content is left alone and reported. If an index exists, the new one is numbered
+(groups_2.json, groups_2.csv).
 """
 
 import argparse
 import csv
+import filecmp
 import json
 import math
 import os
@@ -307,14 +311,43 @@ def plan(groups):
     return out
 
 
+def status(src, dst):
+    """new, present (same content already there) or conflict (something else has that name)."""
+    if not os.path.lexists(dst):
+        return "new"
+    same = dst.is_file() and (os.path.samefile(src, dst) or filecmp.cmp(src, dst, shallow=False))
+    return "present" if same else "conflict"
+
+
 def transfer(src, dst, mode):
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst):                       # appeared since the check
+        raise FileExistsError(f"{dst} already exists")
     if mode == "link":
         os.link(src, dst)
-    elif mode == "move":
-        shutil.move(str(src), str(dst))
-    else:
-        shutil.copy2(src, dst)
+    elif mode == "move" and src.stat().st_dev == dst.parent.stat().st_dev:
+        os.rename(src, dst)
+    else:                                          # finish under a temporary name: no half-written files
+        part = dst.with_name(f"{dst.name}.{os.getpid()}.part")
+        try:
+            shutil.copy2(src, part)
+            os.rename(part, dst)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+        if mode == "move":
+            src.unlink()
+
+
+def index_paths(out):
+    """First free groups[_N].json / .csv pair."""
+    n = 1
+    while True:
+        tail = "" if n == 1 else f"_{n}"
+        pair = out / f"groups{tail}.json", out / f"groups{tail}.csv"
+        if not any(os.path.lexists(p) for p in pair):
+            return pair
+        n += 1
 
 
 def report_rows(groups):
@@ -382,8 +415,8 @@ def main():
     out = a.out_dir.resolve() if a.out_dir else None
     if out == a.input.resolve():
         sys.exit("--out-dir must not be the input folder itself")
-    if out and out.exists() and any(out.iterdir()):
-        sys.exit(f"{a.out_dir} is not empty; choose a new folder")
+    if out and out.exists() and not out.is_dir():
+        sys.exit(f"{a.out_dir} is a file, not a folder")
 
     files, ignored = discover(a.input, out)
     if a.date:                                     # UTC names can be a day off, those are filtered below
@@ -413,6 +446,26 @@ def main():
         return
 
     mode = "move" if a.move else "link" if a.link else "copy"
+    for g in groups:
+        for f in g["members"]:
+            f["status"] = status(f["path"], out / f["target"])
+    state = {st: [f for g in groups for f in g["members"] if f["status"] == st]
+             for st in ("new", "present", "conflict")}
+    if state["present"]:
+        print(f"\n{len(state['present'])} files are already in {a.out_dir} with the same content, skipped"
+              + (" (their originals stay where they are)" if a.move else ""))
+    if state["conflict"]:
+        print(f"\n{len(state['conflict'])} files NOT written, a different file with that name is already there:")
+        for f in state["conflict"]:
+            print(f"  ! {f['path']} -> {f['target']}")
+    stale = [g["name"] for g in groups
+             if not g["problems"] and (out / g["lens_dir"] / "incomplete" / g["name"]).exists()]
+    if stale:
+        print("\nnow complete, but an earlier run left a copy in incomplete/ that you can delete: " + ", ".join(stale))
+    todo = [(f["path"], f["target"]) for f in state["new"]]
+    if not todo:
+        print("\nnothing new to write")
+        sys.exit(1 if state["conflict"] else 0)
     if mode == "copy":
         need = sum(p.stat().st_size for p, _ in todo)
         probe = out
@@ -424,16 +477,18 @@ def main():
     rows = report_rows(groups)                     # written first, so an interrupted run can be traced
     for r, g in zip(rows, groups):
         r["sources"] = [str(f["path"].resolve()) for f in g["members"]]
-    (out / "groups.json").write_text(json.dumps({"input": str(a.input.resolve()), "mode": mode, "groups": rows},
-                                                indent=1), encoding="utf-8")
-    with open(out / "groups.csv", "w", newline="", encoding="utf-8") as fh:
+        r["status"] = [f["status"] for f in g["members"]]
+    json_path, csv_path = index_paths(out)
+    json_path.write_text(json.dumps({"input": str(a.input.resolve()), "mode": mode, "groups": rows},
+                                    indent=1), encoding="utf-8")
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["file", "lens", "lens_folder", "kind", "capture", "complete", "ev_vs_longest", "role"])
+        w.writerow(["file", "lens", "lens_folder", "kind", "capture", "complete", "ev_vs_longest", "role", "status"])
         for g in groups:
             for f in g["members"]:
                 role = f["tag"] or ("" if f["frame"] is None else f"exposure {f['frame']}")
                 w.writerow([f["target"].as_posix(), g["lens"], g["lens_dir"], g["kind"], g["name"],
-                            not g["problems"], "" if f["tag"] else g["ev"].get(f["frame"], ""), role])
+                            not g["problems"], "" if f["tag"] else g["ev"].get(f["frame"], ""), role, f["status"]])
     for src, rel in todo:
         try:
             transfer(src, out / rel, mode)
@@ -441,7 +496,8 @@ def main():
             sys.exit(f"stopped at {src}: {ex}" + ("\n--link needs the output on the same drive as the input"
                                                   if mode == "link" else ""))
     done = {"move": "moved", "link": "linked", "copy": "copied"}[mode]
-    print(f"\n{done} {len(todo)} files -> {a.out_dir}  (index: groups.json, groups.csv)")
+    print(f"\n{done} {len(todo)} files -> {a.out_dir}  (index: {json_path.name}, {csv_path.name})")
+    sys.exit(1 if state["conflict"] else 0)
 
 
 if __name__ == "__main__":
