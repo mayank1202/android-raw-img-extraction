@@ -12,6 +12,7 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `decompand.py` | Black level, knee-point decompanding and gamma tone mapping for a headerless `.raw`. |
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
+| `group_s24_captures.py` | Sort a folder of Open Camera RAW+JPG captures by lens, then by exposure bracket (DNGs, JPEGs and HDR JPEG of one shot). Report only unless `--out-dir` is given. Uses `dng_to_aiisp.py` from the same folder. |
 
 The merge weights each exposure by its expected noise (DNG `NoiseProfile`) and keeps below-black samples,
 so blacks are not lifted. The merged raw and its preview have **no white balance**: the preview looks green.
