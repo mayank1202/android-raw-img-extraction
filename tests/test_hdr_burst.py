@@ -89,6 +89,13 @@ def test_a_frame_of_another_scene_is_left_out(store, odd, seed):
     assert len(fr) == 2 and m is not None
 
 
+@pytest.mark.parametrize("odd,kept", [(0, "a_1"), (2, "a_1")])
+def test_with_a_target_picture_the_middle_exposure_stays_the_anchor(store, odd, kept):
+    fr = [H.load_frame(frame(store, f"a_{i}", picture(9 if i == odd else 8)) + ".dng") for i in range(3)]
+    fr, a, _, _ = H.register(fr, "active", SAT, middle=True)
+    assert len(fr) == 2 and fr[a]["path"].stem == kept
+
+
 def test_three_different_scenes_are_not_merged(store):
     fr, scene, m, _ = run([frame(store, f"a_{i}", picture(20 + i)) for i in range(3)])
     assert len(fr) == 1 and m is None and len(scene["left_out"]) == 2

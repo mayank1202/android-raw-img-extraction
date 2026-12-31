@@ -411,7 +411,8 @@ def register(frames, crop, sat_frac, do_align=True, middle=False):
     -> (frames kept, anchor index, alignment report, scene report). One frame left: nothing to merge."""
     def attempt(fs):
         e_ref = max(f["E"] for f in fs)
-        a = len(fs) // 2 if middle else pick_anchor(fs, sat_frac)
+        here = [f["path"].name for f in fs]
+        a = here.index(mid) if middle and mid in here else pick_anchor(fs, sat_frac)
         rep = align(fs, a, e_ref, sat_frac) if do_align else []
         c = {f["path"].name: same_scene(f, fs[a], e_ref, sat_frac) for i, f in enumerate(fs) if i != a}
         return a, rep, c, [f for i, f in enumerate(fs) if i == a or c[f["path"].name] is None or c[f["path"].name] >= SAME_SCENE]
@@ -419,6 +420,7 @@ def register(frames, crop, sat_frac, do_align=True, middle=False):
     def again(fs):                                                  # alignment changes the frames: read them again
         return [load_frame(f["path"], crop) for f in fs]
     names = [f["path"].name for f in frames]
+    mid = names[len(names) // 2]
     a, rep, corr, same = attempt(frames)
     first = corr
     if len(same) < len(frames):
@@ -1098,9 +1100,12 @@ def main():
     for f in frames:
         print(f"  {f['path'].name}: t={f['t']:.6g}s ISO={f['iso']:g} white={f['white']:g}")
 
+    middle_name = frames[len(frames) // 2]["path"].name            # the base image of Open Camera's HDR alignment
     frames, anchor, areport, scene = register(frames, crop, a.sat_frac, not a.no_align, middle=bool(jpg))
     if scene["left_out"]:
         print("LEFT OUT, not the same picture as the others: " + ", ".join(scene["left_out"]))
+    if jpg and frames[anchor]["path"].name != middle_name:
+        print("  WARNING: the middle exposure was left out, so the HDR JPEG does not fit the merge", file=sys.stderr)
     if len(frames) < 2:
         print(f"NOT MERGED: the exposures show different pictures. The best single one is {frames[0]['path'].name}")
         sys.exit(NOT_MERGED)

@@ -118,19 +118,21 @@ def do_hdr(group, cond, scans, base_iso, base_src, out, a):
     frames = [hdr.load_frame(p, crop) for p in group["dngs"]]
     hdr.check_group(frames)
     frames.sort(key=lambda f: f["E"])
+    middle = frames[len(frames) // 2]["path"].name                   # the base image of Open Camera's HDR alignment
+    frames, anchor, areport, scene = hdr.register(frames, crop, a.sat_frac, not a.no_align, middle=True)
+    if len(frames) < 2 or frames[anchor]["path"].name != middle:
+        raise ValueError("the exposures show different pictures, no merge that fits the HDR JPEG")
     e_ref = frames[-1]["E"]
-    anchor = 1                      # middle exposure: the base image of Open Camera's HDR alignment
     b = hdr.block_size(frames[0]["mosaic"].shape[1])
     bc = b * int(np.ceil(hdr.MIN_CHECK_BLOCK / b))
-    extra = {}
-    if not a.no_align:
-        extra["alignment"] = {"anchor": frames[anchor]["path"].name,
-                              "frames": hdr.align(frames, anchor, e_ref, a.sat_frac)}
-    keep = dropped = None
+    extra = {"scene_check": scene}
+    if areport:
+        extra["alignment"] = {"anchor": frames[anchor]["path"].name, "frames": areport}
+    keep = dropped = moment = None
     if not a.no_deghost:
-        keep, dropped, extra["deghost"] = hdr.deghost_masks(frames, anchor, e_ref, a.sat_frac,
+        keep, dropped, extra["deghost"], moment = hdr.deghost_masks(frames, anchor, e_ref, a.sat_frac,
                                                             a.ghost_threshold, bc)
-    merged, ref, ceil, mstats, dom, no_frame = hdr.merge(frames, a.sat_frac, keep)
+    merged, ref, ceil, mstats, dom, no_frame = hdr.merge(frames, a.sat_frac, keep, moment, anchor)
     codes, comp = hdr.compand(merged, ref, ceil, a.compand_bits)
     check, dis, compared = hdr.artifact_check(frames, merged, ref, a.sat_frac, a.ghost_threshold, bc, keep,
                                                extra.get("deghost", {}).get("dropped_fraction", 0.0))
