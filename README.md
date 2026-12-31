@@ -32,6 +32,17 @@ expected noise and black-level error. The verdict is **clean** when at most 0.5%
 flagged and no more than 5% of the image had a frame rejected. It is printed, stored in the JSON under
 `hdr_burst.artifact_check`, written in the sheet's header, and shown in the GUI after a merge.
 
+### Many brackets at once
+
+```
+python scripts/merge_brackets.py C:\work\data\hawaii C:\work\data\hawaii-hdr
+```
+
+merges every `IMG_<time>_0/_1/_2.dng` bracket below the first folder and puts the merged raws, their JSON files, the phone's
+`_HDR.jpg` and any single DNGs into the second one. `check/` holds the check sheets, `merged.csv` the verdicts. The source folder
+is only read. Run it again to continue after a stop. `--list` shows what would be merged. Gain is written relative to ISO 100
+for every capture (`--base-iso`), so that day and night captures are comparable.
+
 ### Alignment and deghosting
 
 Open Camera shoots the bracket one exposure after another, so hand shake and anything that moves
