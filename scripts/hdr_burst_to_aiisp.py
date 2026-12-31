@@ -43,10 +43,14 @@ Method
      applied only if it is at least MIN_SHIFT px and lowers the residual against its neighbour; each
      CFA plane is then resampled (bilinear). Translation only. Samples interpolated from a clipped
      or outside pixel get no weight.
+     A frame that shows another picture (the phone was already moved away) is left out; if only one is left, nothing
+     is merged and the exit code is 3.
   5. Deghosting (skip with --no-deghost): block MEANS over all pixels are compared with the block's
      reference (the anchor where it is unclipped, else the nearest unclipped exposure). A frame that
      differs by more than --ghost-threshold plus the expected noise (4 sigma) and black-level error is
      dropped there (grown by one block, feathered). Moving content and light flicker both cause this.
+     Where the anchor is clipped and the shorter frames are clearly darker than its clipped value, something bright was
+     there only while the anchor was exposed (fireworks): the anchor is used alone, its clipped colours made neutral.
   6. Weighted merge: w_i = 1 / var(x_i), var(u) = S u + O from the DNG NoiseProfile (scaled from ISO if
      absent). The signal in the weight is a local mean, not the pixel's own noisy value, so noise does
      not bias the result, and below-black samples are kept, so blacks are not lifted. Weights fade out as
@@ -85,6 +89,9 @@ HDR_METHOD = ("inverse-variance merge of relative radiance (x = u * E_ref / E_i,
               "samples excluded, below-black samples kept")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
+TOOL_VERSION = 2                    # 2: frames of another scene are left out; no dark holes in moving lights
+NOT_MERGED = 3                      # exit code: the exposures do not show the same picture
+
 REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup",
                      "find_condition", "label_light")
 _SR = None                                   # sensim.record module, when importable
@@ -218,6 +225,8 @@ def _well(u, f, sat_frac):
 def pick_anchor(frames, sat_frac):
     """Frame with the most well-exposed pixels: the geometry and deghosting reference."""
     counts = [int(_well(_u(f), f, sat_frac)[::4, ::4].sum()) for f in frames]
+    if max(counts) < 0.01 * frames[0]["mosaic"][::4, ::4].size:      # a very dark picture: a few lights must not decide
+        return int(np.argmax([f["E"] for f in frames]))
     return int(np.argmax(counts))
 
 
@@ -366,6 +375,70 @@ def align(frames, anchor_idx, e_ref, sat_frac):
     return [report[k] for k in range(len(frames))]
 
 
+SCENE_BLOCK = 32                    # px; coarse enough for hand rotation, leaves and people that move a little
+SAME_SCENE = 0.25                   # correlation of the structure: same scene 0.8 to 1, with fireworks 0.44, another one below 0.2
+
+
+def same_scene(f, g, e_ref, sat_frac):
+    """Do two aligned frames show the same picture? Correlation of the coarse structure (log block means without the wide
+    light / dark layout that most pictures share), limited to the range both frames can show. None: too little to compare, as
+    in a night where the shorter frame shows only a few lights, and those may move."""
+    k = [e_ref / x["E"] for x in (f, g)]
+    hi = 0.9 * sat_frac * min(k)
+    lo = max(q * (4.0 * np.sqrt(x["noise"][1]) / SCENE_BLOCK + 2.0 * BLACK_ERR_DN / float(x["white"] - np.mean(x["black"])))
+             for q, x in zip(k, (f, g)))
+    if not hi > 2.0 * lo:
+        return None
+    n = SCENE_BLOCK ** 2
+    seen = np.minimum(*[_bsum(np.broadcast_to(x.get("inside", True), x["mosaic"].shape).astype(np.float32), SCENE_BLOCK) / n
+                        for x in (f, g)]) > 0.999
+    v, lit = [], []
+    for q, x in zip(k, (f, g)):
+        m = _bsum(np.minimum(_u_signed(x) * np.float32(q), np.float32(hi)), SCENE_BLOCK) / n
+        lit.append(m > 1.5 * lo)
+        m = np.log2(np.clip(m, lo, hi))
+        w = m
+        for _ in range(12):                                          # a blur of about 6 blocks
+            w = _box3(w)
+        v.append(np.clip(m - w, -1.0, 1.0)[seen])                   # one stop: single lights must not decide
+    if v[0].size < 100 or max(q[seen].mean() for q in lit) < 0.25 or min(np.std(q) for q in v) < 0.03:
+        return None
+    return float(np.corrcoef(v[0], v[1])[0, 1])
+
+
+def register(frames, crop, sat_frac, do_align=True, middle=False):
+    """Align the frames to the anchor and leave out those that show another picture (the phone was moved away).
+    -> (frames kept, anchor index, alignment report, scene report). One frame left: nothing to merge."""
+    def attempt(fs):
+        e_ref = max(f["E"] for f in fs)
+        a = len(fs) // 2 if middle else pick_anchor(fs, sat_frac)
+        rep = align(fs, a, e_ref, sat_frac) if do_align else []
+        c = {f["path"].name: same_scene(f, fs[a], e_ref, sat_frac) for i, f in enumerate(fs) if i != a}
+        return a, rep, c, [f for i, f in enumerate(fs) if i == a or c[f["path"].name] is None or c[f["path"].name] >= SAME_SCENE]
+
+    def again(fs):                                                  # alignment changes the frames: read them again
+        return [load_frame(f["path"], crop) for f in fs]
+    names = [f["path"].name for f in frames]
+    a, rep, corr, same = attempt(frames)
+    first = corr
+    if len(same) < len(frames):
+        if len(same) == 1 and len(frames) > 2:                      # is the anchor itself the odd one out?
+            rest = again([f for i, f in enumerate(frames) if i != a])
+            a2, rep2, corr2, same2 = attempt(rest)
+            if len(same2) > 1:
+                frames, a, rep, corr, same = rest, a2, rep2, corr2, same2
+        if 1 < len(same) < len(frames):
+            frames = again(same)
+            a, rep, corr, _ = attempt(frames)
+        elif len(same) == 1:
+            frames, a, rep = same, 0, []
+    kept = [f["path"].name for f in frames]
+    return frames, a, rep, {
+        "method": "correlation of the coarse structure with the anchor after alignment, frames below the limit are left out",
+        "limit": SAME_SCENE, "correlation": {k: None if v is None else round(v, 3) for k, v in {**first, **corr}.items()},
+        "left_out": [n for n in names if n not in kept]}
+
+
 def _bsum(a, b):
     h, w = a.shape[0] // b * b, a.shape[1] // b * b
     return a[:h, :w].reshape(h // b, b, w // b, b).sum(axis=(1, 3), dtype=np.float64)
@@ -415,8 +488,58 @@ def _block_stats(f, e_ref, sat_frac, b):
     return u * k, err, seen & (unusable < 0.005), seen
 
 
+HOLE = 0.6                          # a shorter frame below this share of what a clipped anchor shows at least
+
+
+def anchor_moment(frames, anchor_idx, xb, seen, ok, shape, b):
+    """Map in [0, 1] of the areas that must come from the anchor although it is clipped there: something bright (a firework,
+    a car light) was there only while the anchor was exposed. The shorter frames show the dark background instead and would cut
+    a hole into it. A lamp that stands still is at least as bright in the shorter frames and is not touched."""
+    a = anchor_idx
+    burnt = seen[a] & ~ok[a]
+    others = [i for i in range(len(frames)) if i != a and frames[i]["E"] < frames[a]["E"]]
+    if not others:
+        return None
+    best = np.max([np.where(seen[i], xb[i], 0.0) for i in others], axis=0)
+    hole = burnt & (best < HOLE * xb[a])
+    if not hole.any():
+        return None
+    lamp = burnt & ~hole
+    e = np.pad(hole, 1)
+    grown = np.any([e[1 + i:e.shape[0] - 1 + i, 1 + j:e.shape[1] - 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)], axis=0)
+    return np.minimum(1.5 * _upsample(_box3((grown & ~lamp).astype(np.float32)), b, shape), 1.0)
+
+
+def neutral_of(info):
+    """Raw colour of white light (R, G, B; green = 1) from AsShotNeutral, or None."""
+    n = d2a._lookup(info["tiff"], info["raw_ifd"], 50728)
+    if not n or len(n) != 3 or not all(v and np.isfinite(v) and v > 0 for v in n):
+        return None
+    return np.asarray(n, np.float32) / np.float32(n[1])
+
+
+def unclip(f, sat_frac):
+    """The frame's signal u with its clipped samples raised, so that a burnt-out area is white and not magenta: a clipped
+    colour is at least what neutral light would give for the darker of the other two colours."""
+    u, n = _u_signed(f), neutral_of(f["info"])
+    if n is None:
+        return u
+    cfa = [str(c)[0].upper() for row in f["info"]["cfa"] for c in row]
+    h, w = u.shape
+    p = np.pad(u, ((0, h % 2), (0, w % 2)), mode="edge")
+    site = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    mean = {c: np.mean([p[y::2, x::2] for (y, x), s in zip(site, cfa) if s == c], axis=0) for c in "RGB"}
+    level = {c: mean[c] / n["RGB".index(c)] for c in "RGB"}
+    for (y, x), c in zip(site, cfa):
+        v = p[y::2, x::2]
+        est = n["RGB".index(c)] * np.minimum(*[level[o] for o in "RGB" if o != c])
+        t = np.clip((v - (sat_frac - 0.05)) / 0.05, 0.0, 1.0)              # no step where a colour reaches its limit
+        p[y::2, x::2] = v + t * np.maximum(est - v, 0.0)
+    return p[:h, :w]
+
+
 def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
-    """Per-pixel keep maps in [0, 1] for each frame, plus block-level stats."""
+    """Per-pixel keep maps in [0, 1] for each frame, block-level stats, and the map of anchor_moment()."""
     n = len(frames)
     xb, err, ok, seen = (np.stack(v) for v in zip(*[_block_stats(f, e_ref, sat_frac, b) for f in frames]))
     logE = np.log2([f["E"] for f in frames])
@@ -436,13 +559,17 @@ def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
     keep = np.stack([np.where(is_ref[i], 1.0, _erode3(keep[i])) for i in range(n)])   # grow drops one block
     shape = frames[0]["mosaic"].shape
     maps = [_upsample(np.where(is_ref[i], 1.0, _box3(keep[i])), b, shape) for i in range(n)]
+    moment = anchor_moment(frames, anchor_idx, xb, seen, ok, shape, b)
+    if moment is not None:                                           # the others count neither there nor in the ghost check
+        maps = [m if i == anchor_idx else np.minimum(m, 1.0 - moment) for i, m in enumerate(maps)]
     dropped = (keep < 0.5) & seen
     stats = {"block_px": b, "threshold": tol, "anchor": frames[anchor_idx]["path"].name,
              "blocks_with_a_frame_dropped": int(dropped.any(0).sum()),
              "dropped_fraction": round(float(dropped.any(0).mean()), 6),
              "per_frame_dropped_fraction": {frames[i]["path"].name: round(float(dropped[i].mean()), 6)
-                                            for i in range(n)}}
-    return maps, dropped.any(0), stats
+                                            for i in range(n)},
+             "clipped_anchor_kept_fraction": round(float((moment > 0.5).mean()), 6) if moment is not None else 0.0}
+    return maps, dropped.any(0), stats, moment
 
 
 def _quads(a, op):
@@ -476,10 +603,10 @@ def _quad_weight(u, mean, usable, f, gain, sat_frac, fade):
     return wt[:u.shape[0], :u.shape[1]].astype(np.float32)
 
 
-def merge(frames, sat_frac, keep=None):
+def merge(frames, sat_frac, keep=None, moment=None, anchor_idx=0):
     """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats, dominant frame
     index per pixel, mask of pixels without any usable frame). keep: per-frame per-pixel weights (deghost).
-    x may be slightly negative (noise below black); compand() adds the pedestal."""
+    x may be slightly negative (noise below black); compand() adds the pedestal. moment: where the anchor is used alone."""
     ref = max(frames, key=lambda f: f["E"])
     short = min(frames, key=lambda f: f["E"])
     e_ref = ref["E"]
@@ -511,6 +638,11 @@ def merge(frames, sat_frac, keep=None):
     tiny = 1e-6 * float(den0.max()) if den0.max() > 0 else 1.0
     merged = np.where(den > tiny, num / np.maximum(den, 1e-30),
                       np.where(den0 > tiny, num0 / np.maximum(den0, 1e-30), bound))
+    if moment is not None:
+        x = unclip(frames[anchor_idx], sat_frac) * np.float32(e_ref / frames[anchor_idx]["E"])
+        inside = frames[anchor_idx].get("inside", True)
+        merged = np.where(inside, merged + moment * (x - merged), merged)
+        dom[(moment > 0.5) & inside] = anchor_idx
     merged = np.minimum(merged, h_ceil).astype(np.float32)
     stats = {
         "pixels_without_usable_frame": int((den0 <= tiny).sum()),
@@ -739,6 +871,7 @@ def build_outputs(codes, comp, frames, ref, h_ceil, merge_stats, sat_frac, out_d
         "reference_frame": ref["path"].name,
         "hdr_ceiling_x_reference": round(float(h_ceil), 4),
         "saturation_fraction": sat_frac,
+        "tool_version": TOOL_VERSION,
         "merge_stats": merge_stats,
         "frames": [{
             "file": f["path"].name,
@@ -965,14 +1098,17 @@ def main():
     for f in frames:
         print(f"  {f['path'].name}: t={f['t']:.6g}s ISO={f['iso']:g} white={f['white']:g}")
 
+    frames, anchor, areport, scene = register(frames, crop, a.sat_frac, not a.no_align, middle=bool(jpg))
+    if scene["left_out"]:
+        print("LEFT OUT, not the same picture as the others: " + ", ".join(scene["left_out"]))
+    if len(frames) < 2:
+        print(f"NOT MERGED: the exposures show different pictures. The best single one is {frames[0]['path'].name}")
+        sys.exit(NOT_MERGED)
     e_ref = max(f["E"] for f in frames)
-    # with a target: the middle exposure, the base image of Open Camera's HDR alignment
-    anchor = len(frames) // 2 if jpg else pick_anchor(frames, a.sat_frac)
     b = block_size(frames[0]["mosaic"].shape[1])                # thumbnail grid
     bc = b * int(np.ceil(MIN_CHECK_BLOCK / b))                  # check / deghost grid: a multiple of it, >= 8 px
-    extra = {}
-    if not a.no_align:
-        areport = align(frames, anchor, e_ref, a.sat_frac)
+    extra = {"scene_check": scene}
+    if areport:
         extra["alignment"] = {"anchor": frames[anchor]["path"].name, "method": "chained phase correlation + least squares "
                               "(2x2-binned log radiance in the common range, sub-pixel), per-CFA-plane bilinear "
                               "resampling", "frames": areport}
@@ -980,13 +1116,13 @@ def main():
             f"{r['file']} {r['shift_yx_px'][0]:+.1f},{r['shift_yx_px'][1]:+.1f} px" + ("" if r.get("note", "ok") == "ok"
                                                                             else f" ({r['note']})")
             for r in areport if not r.get("anchor")))
-    keep, dropped, dstats = None, None, None
+    keep, dropped, dstats, moment = None, None, None, None
     if not a.no_deghost:
-        keep, dropped, dstats = deghost_masks(frames, anchor, e_ref, a.sat_frac, a.ghost_threshold, bc)
+        keep, dropped, dstats, moment = deghost_masks(frames, anchor, e_ref, a.sat_frac, a.ghost_threshold, bc)
         extra["deghost"] = dstats
         print(f"deghosting: a frame was rejected (motion or flicker) in {100 * dstats['dropped_fraction']:.1f}% of the frame")
 
-    merged, ref, h_ceil, mstats, dom, no_frame = merge(frames, a.sat_frac, keep)
+    merged, ref, h_ceil, mstats, dom, no_frame = merge(frames, a.sat_frac, keep, moment, anchor)
     codes, comp = compand(merged, ref, h_ceil, a.compand_bits)
     name = a.name or (ref["path"].stem + "_hdr")
     out_dir = Path(a.out_dir)
