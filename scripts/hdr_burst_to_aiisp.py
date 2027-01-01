@@ -41,7 +41,8 @@ Method
      one with the most well-exposed pixels). Phase correlation on a 2x2-binned log image gives the
      whole-pixel shift, least squares on the pixels both frames expose well refines it. A shift is
      applied only if it is at least MIN_SHIFT px and lowers the residual against its neighbour; each
-     CFA plane is then resampled (bilinear). Translation only. Samples interpolated from a clipped
+     frame is then resampled without blur (windowed sinc, green carries the detail; bilinear
+     only next to clipped pixels). Translation only. Samples interpolated from a clipped
      or outside pixel get no weight.
      A frame that shows another picture (the phone was already moved away) is left out; if only one is left, nothing
      is merged and the exit code is 3.
@@ -89,7 +90,7 @@ HDR_METHOD = ("inverse-variance merge of relative radiance (x = u * E_ref / E_i,
               "samples excluded, below-black samples kept")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
-TOOL_VERSION = 2                    # 2: frames of another scene are left out; no dark holes in moving lights
+TOOL_VERSION = 3                    # 2: frames of another scene are left out; no dark holes in moving lights. 3: shifted frames stay sharp
 NOT_MERGED = 3                      # exit code: the exposures do not show the same picture
 
 REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup",
@@ -334,9 +335,76 @@ def _shift_bilinear(p, dy, dx):
     return out, cov
 
 
+def _shift_sinc(p, dy, dx, a=4):
+    """out[y, x] = p[y + dy, x + dx] with a windowed sinc (Lanczos, 2a taps): no blur, unlike bilinear. Edges repeat."""
+    for axis, d in ((0, dy), (1, dx)):
+        i = int(np.floor(d))
+        t = np.arange(-a + 1, a + 1) - (d - i)
+        k = np.sinc(t) * np.sinc(t / a)
+        if d == i:
+            k = (t == 0).astype(float)
+        k /= k.sum()
+        n, out = p.shape[axis], np.zeros_like(p)
+        for j, w in enumerate(k):
+            if abs(w) > 1e-7:
+                out += np.float32(w) * np.take(p, np.clip(np.arange(n) + i - a + 1 + j, 0, n - 1), axis)
+        p = out
+    return p
+
+
+def _box(m, r):
+    """(2r + 1)^2 mean, edges repeat."""
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r + 1, r)
+        c = np.cumsum(np.pad(m, pad, mode="edge"), axis=axis, dtype=np.float64)
+        n = m.shape[axis]
+        m = ((np.take(c, np.arange(2 * r + 1, n + 2 * r + 1), axis) - np.take(c, np.arange(n), axis)) / (2 * r + 1)).astype(np.float32)
+    return m
+
+
+def _green_everywhere(z, at):
+    """Green at every pixel (Hamilton-Adams: along the direction that changes less). z: mosaic in white-balanced units, at: green sites."""
+    q = np.pad(z, 2, mode="reflect")
+    h, w = z.shape
+    s = lambda y, x: q[2 + y:2 + y + h, 2 + x:2 + x + w]
+    est, chg = [], []
+    for y, x in ((0, 1), (1, 0)):
+        a, b, c = s(-y, -x), s(y, x), 2 * z - s(-2 * y, -2 * x) - s(2 * y, 2 * x)
+        est.append((a + b) / 2 + c / 4)
+        chg.append(_box(np.abs(a - b) + np.abs(c), 1) ** 2 + np.float32(1e-9))
+    return np.where(at, z, (chg[1] * est[0] + chg[0] * est[1]) / (chg[0] + chg[1]))
+
+
+def _shift_sharp(f, dy, dx):
+    """The frame's mosaic shifted by (dy, dx) without losing detail. The pixels of one colour are 2 px apart, too far for a good
+    interpolation on their own, so green is filled in first and carries the detail; red and blue follow as differences to it, half and
+    half with their own interpolation (least false colour)."""
+    h, w = f["mosaic"].shape
+    cfa = [str(c)[0].upper() for row in f["info"]["cfa"] for c in row]
+    site = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    z = f["mosaic"] - f["black"]
+    n = neutral_of(f["info"])
+    if n is None:
+        mean = {c: np.mean([z[y::2, x::2].mean() for (y, x), v in zip(site, cfa) if v == c]) for c in "RGB"}
+        n = np.maximum(np.array([mean[c] for c in "RGB"], np.float32) / max(mean["G"], 1e-3), 0.05)
+    gain = np.tile(np.array([n["RGB".index(c)] for c in cfa], np.float32).reshape(2, 2), (h // 2 + 1, w // 2 + 1))[:h, :w]
+    at = np.tile(np.array([c == "G" for c in cfa]).reshape(2, 2), (h // 2 + 1, w // 2 + 1))[:h, :w]
+    z = z / gain
+    g = _green_everywhere(z, at)
+    out = _shift_sinc(g, dy, dx)
+    for (y, x), c in zip(site, cfa):
+        if c != "G":
+            own = _shift_sinc(np.ascontiguousarray(z[y::2, x::2]), dy / 2.0, dx / 2.0)
+            dif = _shift_sinc(np.ascontiguousarray((z - g)[y::2, x::2]), dy / 2.0, dx / 2.0)
+            out[y::2, x::2] = 0.5 * (own + out[y::2, x::2] + dif)
+    return out * gain + f["black"]
+
+
 def shift_frame(f, dy, dx, sat_frac):
-    """Resample each CFA colour plane by (dy, dx) pixels; keeps the Bayer phase for any shift.
-    "inside": the sample exists; "cover": it also has no clipped pixel in its interpolation."""
+    """The frame moved by (dy, dx) pixels; keeps the Bayer phase for any shift. "inside": the sample exists; "cover": it also has
+    no clipped pixel next to it. Detail is kept (_shift_sharp); close to clipped pixels plain bilinear per colour plane, a sinc
+    rings there."""
     m = f["mosaic"]
     clipped = (_u(f) >= sat_frac).astype(np.float32)
     clip = np.zeros(m.shape, bool)
@@ -349,6 +417,10 @@ def shift_frame(f, dy, dx, sat_frac):
             cov[y0::2, x0::2] = c
             clip[y0::2, x0::2] = _shift_bilinear(np.ascontiguousarray(clipped[y0::2, x0::2]),
                                                  dy / 2.0, dx / 2.0)[0] > 1e-3
+    near = _box(clipped, 10) > 1e-6
+    near = _shift(near, int(round(dy)), int(round(dx)), True)
+    if not near.all():
+        out = np.where(near, out, _shift_sharp(f, dy, dx)).astype(np.float32)
     f["mosaic"] = out
     f["inside"] = cov
     f["cover"] = cov & ~clip
@@ -1115,8 +1187,8 @@ def main():
     extra = {"scene_check": scene}
     if areport:
         extra["alignment"] = {"anchor": frames[anchor]["path"].name, "method": "chained phase correlation + least squares "
-                              "(2x2-binned log radiance in the common range, sub-pixel), per-CFA-plane bilinear "
-                              "resampling", "frames": areport}
+                              "(2x2-binned log radiance in the common range, sub-pixel), resampled with a windowed "
+                              "sinc on green and colour differences, bilinear next to clipped pixels", "frames": areport}
         print("alignment to " + frames[anchor]["path"].name + ": " + ", ".join(
             f"{r['file']} {r['shift_yx_px'][0]:+.1f},{r['shift_yx_px'][1]:+.1f} px" + ("" if r.get("note", "ok") == "ok"
                                                                             else f" ({r['note']})")

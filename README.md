@@ -60,6 +60,8 @@ would otherwise appear twice in the merge. Before merging:
   chained through neighbouring exposures. Phase correlation finds the shift and least squares refines it.
   Shifts under 0.25 px, or that do not improve the match, are not applied. Very dark bursts cannot be
   aligned, so keep the phone still. Translation only: no rotation or parallax.
+  The shifted exposures keep their detail (windowed sinc, green carries the detail). Versions before 3 averaged neighbours
+  (bilinear), which made bright areas softer: merge those captures again.
 - **Deghosting** compares every frame, block by block, with the anchor (or, where the anchor is clipped
   the nearest unclipped exposure). Where a frame disagrees by more than `--ghost-threshold` plus noise,
   it is left out there (grown by one block and feathered). Moving objects and light flicker both cause

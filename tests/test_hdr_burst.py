@@ -122,3 +122,42 @@ def test_fireworks_get_no_dark_holes_and_stay_white(store, dark):
     assert abs((r / NEUTRAL[0]).mean() / g.mean() - 1) < 0.12 and abs((b / NEUTRAL[2]).mean() / g.mean() - 1) < 0.12
     for i in (0, 1):                                                 # the others' streaks do not show up
         assert m[220:680, 300 + 200 * i:312 + 200 * i].mean() < 0.15
+
+
+def moved(h, w, dy, dx, cfa=CFA, seed=3):
+    """Mosaics of fine texture (nothing finer than a lens shows) before and after an exact shift, in DN."""
+    r = np.random.default_rng(seed)
+    fy, fx = np.fft.fftfreq(h)[:, None], np.fft.rfftfreq(w)[None]
+    rad = np.hypot(fy, fx)
+    S = np.fft.rfft2(r.normal(0, 1, (h, w))) * np.exp(-2 * (np.pi * 0.8 * rad) ** 2) / np.maximum(rad, 1 / h)
+    f = lambda y, x: np.fft.irfft2(S * np.exp(2j * np.pi * (fy * y + fx * x)), (h, w))
+    a, b = f(0, 0), f(dy, dx)
+    lo, hi = a.min(), a.max()
+    k = np.tile(np.array([[NEUTRAL["RGB".index(c)] for c in row] for row in cfa], np.float32), (h // 2, w // 2))
+    return [(BLACK + k * (60 + 700 * (v - lo) / (hi - lo))).astype(np.float32) for v in (a, b)]
+
+
+@pytest.mark.parametrize("cfa", [CFA, [["G", "B"], ["R", "G"]]])
+def test_a_shifted_frame_stays_sharp(store, cfa):
+    for dy, dx in ((1.3, -2.7), (5.0, 3.0), (-0.9, 0.6)):
+        a, want = moved(256, 320, dy, dx, cfa)
+        f = lambda: dict(mosaic=a.copy(), black=np.full(a.shape, BLACK, np.float32), white=WHITE, info=dict(cfa=cfa))
+        g = f()
+        H.shift_frame(g, dy, dx, SAT)
+        mid = (slice(24, -24), slice(24, -24))
+        plain = np.zeros_like(a)
+        for y in (0, 1):
+            for x in (0, 1):
+                plain[y::2, x::2] = H._shift_bilinear(np.ascontiguousarray(a[y::2, x::2]), dy / 2, dx / 2)[0]
+        err = lambda v: float(np.sqrt(np.mean((v - want)[mid] ** 2)))
+        assert err(g["mosaic"]) < 0.65 * err(plain), (dy, dx, err(g["mosaic"]), err(plain))
+        assert g["inside"][mid].all() and g["cover"][mid].all()
+
+
+def test_nothing_rings_next_to_a_lamp(store):
+    a = np.full((128, 128), BLACK + 50, np.float32)
+    a[60:68, 60:68] = WHITE
+    g = dict(mosaic=a.copy(), black=np.full(a.shape, BLACK, np.float32), white=WHITE, info=dict(cfa=CFA))
+    H.shift_frame(g, 1.4, -0.7, SAT)
+    v = g["mosaic"][g["inside"]]
+    assert v.min() > BLACK + 49 and v.max() <= WHITE + 1e-3
