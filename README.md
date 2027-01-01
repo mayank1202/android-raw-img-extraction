@@ -62,10 +62,13 @@ would otherwise appear twice in the merge. Before merging:
   aligned, so keep the phone still. Translation only: no rotation or parallax.
   The shifted exposures keep their detail (windowed sinc, green carries the detail). Versions before 3 averaged neighbours
   (bilinear), which made bright areas softer: merge those captures again.
+  At night a short exposure shows little more than the lamps. It is then aligned by them (`"by": "lights"` in the JSON). Versions
+  before 4 left it unaligned, and its dark background was cut into the lamps as black holes.
 - **Deghosting** compares every frame, block by block, with the anchor (or, where the anchor is clipped
   the nearest unclipped exposure). Where a frame disagrees by more than `--ghost-threshold` plus noise,
   it is left out there (grown by one block and feathered). Moving objects and light flicker both cause
-  this. Those areas are shown **yellow** in the thumbnail.
+  this. Those areas are shown **yellow** in the thumbnail. A burnt-out frame proves how bright a place is at least: where every
+  usable frame shows clearly less (a firework, a flickering LED lamp), the burnt-out one is used, as white.
 
 `--no-align` (tripod shots) and `--no-deghost` switch them off. The ghost check then measures what the
 merge actually used.

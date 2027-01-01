@@ -90,7 +90,8 @@ HDR_METHOD = ("inverse-variance merge of relative radiance (x = u * E_ref / E_i,
               "samples excluded, below-black samples kept")
 
 # Functions this script takes from dng_to_aiisp.py. Older copies of that file lack some of them.
-TOOL_VERSION = 3                    # 2: frames of another scene are left out; no dark holes in moving lights. 3: shifted frames stay sharp
+TOOL_VERSION = 4                    # 2: frames of another scene are left out; no dark holes in moving lights. 3: shifted frames stay sharp
+                                    # 4: no dark holes in lamps; dark short exposures are aligned by their lamps
 NOT_MERGED = 3                      # exit code: the exposures do not show the same picture
 
 REQUIRED_FROM_D2A = ("extract", "scan", "build_record", "to_meta", "expand", "_first", "_lookup",
@@ -306,6 +307,67 @@ def estimate_shift(f, anchor, e_ref, sat_frac, max_frac=0.1):
     return (dy, dx), gain, "ok"
 
 
+LIGHTS = 200                        # 2x2 quads brighter than the noise that the short frame must show, in both frames
+
+
+def shift_by_lights(f, target, e_ref, sat_frac, max_frac=0.03):
+    """Like estimate_shift(), for a frame that is too dark for it: at night a short exposure shows little more than the lamps, and
+    those are burnt out in the longer frame. Cut off at the longer frame's white, both show the same picture: as bright as the longer
+    one in the lamps, and noise below `lo` counts as dark. Left unaligned, the dark background of the short frame was cut into the lamps."""
+    k = e_ref / f["E"], e_ref / target["E"]
+    hi = sat_frac * min(k)
+    lo = max(q * (6.0 * np.sqrt(x["noise"][1]) / 6.0 + BLACK_ERR_DN / float(x["white"] - np.mean(x["black"]))) for q, x in zip(k, (f, target)))
+    lo = max(lo, 0.02 * hi)
+    if not hi > 4.0 * lo:
+        return (0.0, 0.0), 0.0, "no common exposure range"
+    v = []
+    for q, x in zip(k, (f, target)):
+        u = np.minimum(_u_signed(x) * np.float32(q), np.float32(hi))
+        u = np.where(x.get("inside", True), u, 0.0)
+        h, w = u.shape[0] // 2 * 2, u.shape[1] // 2 * 2
+        v.append(np.log(np.clip(_box3(u[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))), lo, hi) / lo).astype(np.float32))
+    b, a = v
+    if min((a > 1.0).sum(), (b > 1.0).sum()) < LIGHTS:
+        return (0.0, 0.0), 0.0, "too dark to align"
+    win = np.outer(np.hanning(a.shape[0]), np.hanning(a.shape[1])).astype(np.float32)
+    fa, fb = np.fft.rfft2((a - a.mean()) * win), np.fft.rfft2((b - b.mean()) * win)
+    r = np.fft.irfft2(fb * np.conj(fa), s=a.shape)               # plain correlation: the dark parts are empty, no whitening
+    ny, nx = r.shape
+    far = np.ones(r.shape, bool)
+    my, mx = int(max_frac * ny), int(max_frac * nx)
+    far[np.ix_(np.r_[0:my + 1, ny - my:ny], np.r_[0:mx + 1, nx - mx:nx])] = False
+    iy, ix = np.unravel_index(int(np.argmax(np.where(far, -np.inf, r))), r.shape)
+    dy, dx = float(iy - ny if iy > ny // 2 else iy), float(ix - nx if ix > nx // 2 else ix)
+
+    def miss(dy, dx):
+        s, c = _shift_bilinear(b, dy, dx)
+        m = c & ((a > 0.3) | (s > 0.3))
+        return (float(np.mean((s[m] - a[m]) ** 2)) if m.any() else np.inf), s, m
+    r0 = miss(0.0, 0.0)[0]
+    best = (miss(dy, dx)[0], dy, dx)
+    gy, gx = np.gradient(a)
+    for _ in range(10):
+        _, s, m = miss(dy, dx)
+        y, x, e = gy[m], gx[m], (s - a)[m]
+        A = np.array([[y @ y, y @ x], [y @ x, x @ x]], np.float64)
+        if np.linalg.det(A) <= 1e-6 * np.trace(A) ** 2:
+            break
+        sy, sx = np.clip(np.linalg.solve(A, [y @ e, x @ e]), -1, 1)
+        dy, dx = dy - sy, dx - sx
+        c = miss(dy, dx)[0]
+        if c < best[0]:
+            best = (c, float(dy), float(dx))
+        if abs(sy) + abs(sx) < 0.01:
+            break
+    gain = 1.0 - best[0] / r0 if 0 < r0 < np.inf else 0.0
+    dy, dx = 2.0 * best[1], 2.0 * best[2]
+    if max(abs(dy), abs(dx)) < MIN_SHIFT:
+        return (0.0, 0.0), gain, "ok"
+    if gain < 0.4:                                               # lights that moved (fireworks, cars) explain less
+        return (0.0, 0.0), gain, f"shift {dy:.1f},{dx:.1f} px by the lights rejected (does not improve the match)"
+    return (dy, dx), gain, "ok"
+
+
 def _shift(a, dy, dx, fill):
     """out[y, x] = a[y + dy, x + dx] for integer dy, dx; outside -> fill."""
     out = np.full_like(a, fill)
@@ -440,10 +502,18 @@ def align(frames, anchor_idx, e_ref, sat_frac):
             target = frames[anchor_idx]
             (dy, dx), gain, note2 = estimate_shift(f, target, e_ref, sat_frac)
             note = note2 if note2 == "ok" else note
+        lights = False
+        if note != "ok":                                             # too dark for that: by its lamps
+            for t in ([frames[nb]] if nb == anchor_idx else [frames[nb], frames[anchor_idx]]):
+                s2, g2, n2 = shift_by_lights(f, t, e_ref, sat_frac)
+                if n2 == "ok":
+                    (dy, dx), gain, note, target, lights = s2, g2, "ok", t, True
+                    break
         if dy or dx:
             shift_frame(f, dy, dx, sat_frac)
         report[k] = {"file": f["path"].name, "shift_yx_px": [round(dy, 2), round(dx, 2)],
-                     "registered_to": target["path"].name, "residual_explained": round(gain, 4), "note": note}
+                     "registered_to": target["path"].name, "residual_explained": round(gain, 4), "note": note,
+                     **({"by": "lights"} if lights else {})}
     return [report[k] for k in range(len(frames))]
 
 
@@ -565,23 +635,34 @@ def _block_stats(f, e_ref, sat_frac, b):
 HOLE = 0.6                          # a shorter frame below this share of what a clipped anchor shows at least
 
 
-def anchor_moment(frames, anchor_idx, xb, seen, ok, shape, b):
-    """Map in [0, 1] of the areas that must come from the anchor although it is clipped there: something bright (a firework,
-    a car light) was there only while the anchor was exposed. The shorter frames show the dark background instead and would cut
-    a hole into it. A lamp that stands still is at least as bright in the shorter frames and is not touched."""
-    a = anchor_idx
-    burnt = seen[a] & ~ok[a]
-    others = [i for i in range(len(frames)) if i != a and frames[i]["E"] < frames[a]["E"]]
-    if not others:
-        return None
-    best = np.max([np.where(seen[i], xb[i], 0.0) for i in others], axis=0)
-    hole = burnt & (best < HOLE * xb[a])
-    if not hole.any():
-        return None
-    lamp = burnt & ~hole
-    e = np.pad(hole, 1)
-    grown = np.any([e[1 + i:e.shape[0] - 1 + i, 1 + j:e.shape[1] - 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)], axis=0)
-    return np.minimum(1.5 * _upsample(_box3((grown & ~lamp).astype(np.float32)), b, shape), 1.0)
+def anchor_moment(frames, anchor_idx, xb, seen, ok, err, shape, b):
+    """Areas that must come from a frame although it is clipped there, because every usable frame shows less light than the
+    clipped one proves. -> [(frame, map in [0, 1])], or None.
+    The anchor: something bright (a firework, a car light) was there only while it was exposed. The shorter frames show the dark
+    background instead and would cut a hole into it. A lamp that stands still is at least as bright in them and is not touched.
+    Another clipped frame: a lamp that flickers (LED) and was off in the shortest exposure, or that lies elsewhere in it."""
+    a, n = anchor_idx, len(frames)
+    out, taken = [], np.zeros(xb.shape[1:], bool)
+    for r in [a] + sorted((i for i in range(n) if i != a), key=lambda i: -frames[i]["E"]):
+        burnt = seen[r] & ~ok[r] & ~taken
+        others = [i for i in range(n) if frames[i]["E"] < frames[r]["E"]]
+        if not others:
+            continue
+        if r == a:
+            best = np.max([np.where(seen[i], xb[i], 0.0) for i in others], axis=0)
+            hole = burnt & (best < HOLE * xb[r])
+        else:                                                       # only what would be used instead counts, and a longer
+            fine = np.any([ok[i] for i in range(n) if frames[i]["E"] > frames[r]["E"]] + [np.zeros_like(burnt)], axis=0)
+            best = np.max([np.where(ok[i], xb[i] + err[i], 0.0) for i in others], axis=0)        # frame that is not clipped is right
+            hole = burnt & ~fine & np.any([ok[i] for i in others], axis=0) & (best < HOLE * xb[r])
+        if not hole.any():
+            continue
+        lamp = burnt & ~hole
+        e = np.pad(hole, 1)
+        grown = np.any([e[1 + i:e.shape[0] - 1 + i, 1 + j:e.shape[1] - 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)], axis=0)
+        taken |= hole
+        out.append((r, np.minimum(1.5 * _upsample(_box3((grown & ~lamp).astype(np.float32)), b, shape), 1.0)))
+    return out or None
 
 
 def neutral_of(info):
@@ -633,16 +714,17 @@ def deghost_masks(frames, anchor_idx, e_ref, sat_frac, tol, b):
     keep = np.stack([np.where(is_ref[i], 1.0, _erode3(keep[i])) for i in range(n)])   # grow drops one block
     shape = frames[0]["mosaic"].shape
     maps = [_upsample(np.where(is_ref[i], 1.0, _box3(keep[i])), b, shape) for i in range(n)]
-    moment = anchor_moment(frames, anchor_idx, xb, seen, ok, shape, b)
-    if moment is not None:                                           # the others count neither there nor in the ghost check
-        maps = [m if i == anchor_idx else np.minimum(m, 1.0 - moment) for i, m in enumerate(maps)]
+    moment = anchor_moment(frames, anchor_idx, xb, seen, ok, err, shape, b)
+    for r, mo in moment or []:                                       # the others count neither there nor in the ghost check
+        maps = [m if i == r else np.minimum(m, 1.0 - mo) for i, m in enumerate(maps)]
     dropped = (keep < 0.5) & seen
     stats = {"block_px": b, "threshold": tol, "anchor": frames[anchor_idx]["path"].name,
              "blocks_with_a_frame_dropped": int(dropped.any(0).sum()),
              "dropped_fraction": round(float(dropped.any(0).mean()), 6),
              "per_frame_dropped_fraction": {frames[i]["path"].name: round(float(dropped[i].mean()), 6)
                                             for i in range(n)},
-             "clipped_anchor_kept_fraction": round(float((moment > 0.5).mean()), 6) if moment is not None else 0.0}
+             "clipped_anchor_kept_fraction": round(sum(float((mo > 0.5).mean()) for r, mo in moment or [] if r == anchor_idx), 6),
+             "clipped_other_kept_fraction": round(sum(float((mo > 0.5).mean()) for r, mo in moment or [] if r != anchor_idx), 6)}
     return maps, dropped.any(0), stats, moment
 
 
@@ -680,7 +762,8 @@ def _quad_weight(u, mean, usable, f, gain, sat_frac, fade):
 def merge(frames, sat_frac, keep=None, moment=None, anchor_idx=0):
     """Returns (merged radiance x in reference units, reference frame, HDR ceiling, stats, dominant frame
     index per pixel, mask of pixels without any usable frame). keep: per-frame per-pixel weights (deghost).
-    x may be slightly negative (noise below black); compand() adds the pedestal. moment: where the anchor is used alone."""
+    x may be slightly negative (noise below black); compand() adds the pedestal. moment: where a clipped frame is used alone
+    (anchor_moment)."""
     ref = max(frames, key=lambda f: f["E"])
     short = min(frames, key=lambda f: f["E"])
     e_ref = ref["E"]
@@ -712,11 +795,11 @@ def merge(frames, sat_frac, keep=None, moment=None, anchor_idx=0):
     tiny = 1e-6 * float(den0.max()) if den0.max() > 0 else 1.0
     merged = np.where(den > tiny, num / np.maximum(den, 1e-30),
                       np.where(den0 > tiny, num0 / np.maximum(den0, 1e-30), bound))
-    if moment is not None:
-        x = unclip(frames[anchor_idx], sat_frac) * np.float32(e_ref / frames[anchor_idx]["E"])
-        inside = frames[anchor_idx].get("inside", True)
-        merged = np.where(inside, merged + moment * (x - merged), merged)
-        dom[(moment > 0.5) & inside] = anchor_idx
+    for r, mo in moment or []:
+        x = unclip(frames[r], sat_frac) * np.float32(e_ref / frames[r]["E"])
+        inside = frames[r].get("inside", True)
+        merged = np.where(inside, merged + mo * (x - merged), merged)
+        dom[(mo > 0.5) & inside] = r
     merged = np.minimum(merged, h_ceil).astype(np.float32)
     stats = {
         "pixels_without_usable_frame": int((den0 <= tiny).sum()),

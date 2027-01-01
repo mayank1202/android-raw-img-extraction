@@ -161,3 +161,70 @@ def test_nothing_rings_next_to_a_lamp(store):
     H.shift_frame(g, 1.4, -0.7, SAT)
     v = g["mosaic"][g["inside"]]
     assert v.min() > BLACK + 49 and v.max() <= WHITE + 1e-3
+
+
+def night(seed=7, h=960, w=1280, n=90, lamp=10.0):
+    """A dark scene with small lamps: far too dark for the short exposure, apart from the lamps."""
+    r = np.random.default_rng(seed)
+    y = picture(seed, h, w) * 0.15
+    at = [(int(r.integers(60, h - 60)), int(r.integers(60, w - 60))) for _ in range(n)]
+    for a, b in at:
+        y[a - 6:a + 7, b - 6:b + 7] = lamp * r.uniform(0.6, 1.2)
+    return y, at
+
+
+def lamp_values(m, at):
+    return np.array([m[a - 3:a + 4, b - 3:b + 4].min() for a, b in at])
+
+
+def test_a_dark_short_exposure_is_aligned_by_its_lamps(store):
+    """Real case IMG_20261227_215749: "too little of the frame is well exposed", so the shortest frame stayed 20 pixels off and its dark
+    background was cut into every lamp."""
+    y, at = night()
+    light = [np.roll(y, s, (0, 1)) for s in ((14, 26), (6, 12), (0, 0))]
+    fr, _, m, _ = run([frame(store, f"a_{i}", light[i]) for i in range(3)])
+    assert len(fr) == 3
+    e = max(f["E"] for f in fr)
+    f0 = [H.load_frame(f"a_{i}.dng") for i in range(3)]
+    rep = H.align(f0, 2, e, SAT)
+    assert np.abs(np.array(rep[0]["shift_yx_px"]) - (14, 26)).max() < 0.6 and np.abs(np.array(rep[1]["shift_yx_px"]) - (6, 12)).max() < 0.6
+    v = lamp_values(m, at)
+    assert np.median(v) > 2.5 and v.min() > 0.9                      # before: 0.01 in the lamps (a blue pixel of a lamp at 6 is at 3.6)
+
+
+def test_lamps_that_are_off_in_the_short_exposure_stay_bright(store):
+    """LED lamps flicker. The middle exposure is burnt out there, so the lamp is at least that bright: the short one is wrong."""
+    y, at = night(8)
+    off, _ = night(8, lamp=0.01)
+    fr, _, m, _ = run([frame(store, f"a_{i}", (off, y, y)[i]) for i in range(3)])
+    v = lamp_values(m, at)
+    assert len(fr) == 3 and v.min() > 1.8                            # the middle exposure is white at 4, its blue at 2.4
+    a, b = at[0][0] // 2 * 2, at[0][1] // 2 * 2
+    assert abs(m[a, b] / NEUTRAL[0] / m[a, b + 1] - 1) < 0.1 and abs(m[a + 1, b + 1] / NEUTRAL[2] / m[a, b + 1] - 1) < 0.1
+
+
+def test_a_burnt_out_edge_that_only_the_longest_frame_covers_is_white(store):
+    """Real case IMG_20261229_065503: a magenta stripe along the left edge."""
+    y = picture(9)
+    y[:, :300] = 3.0
+    light = [np.roll(y, (0, s), (0, 1)) for s in (-26, -16, 0)]
+    for z, s in zip(light, (-26, -16, 0)):
+        if s:
+            z[:, :300 + s] = 3.0
+    _, _, m, _ = run([frame(store, f"a_{i}", light[i]) for i in range(3)])
+    edge = m[100:800, :8]
+    g = edge[0::2, 1::2].mean()
+    assert abs(edge[0::2, 0::2].mean() / NEUTRAL[0] / g - 1) < 0.12 and abs(edge[1::2, 1::2].mean() / NEUTRAL[2] / g - 1) < 0.12
+
+
+def test_moving_lights_do_not_shift_a_still_night(store):
+    """Fireworks and car lights: the short frame must not be moved onto them."""
+    y, at = night(11, n=40)
+    light = []
+    for i in range(3):
+        z = y.copy()
+        z[300:600, 400 + 24 * i:430 + 24 * i] = 9.0                  # a large light that moves
+        light.append(z)
+    fr = sorted([H.load_frame(frame(store, f"a_{i}", light[i]) + ".dng") for i in range(3)], key=lambda f: f["E"])
+    rep = H.align(fr, 2, 1.0, SAT)
+    assert max(abs(v) for r in rep for v in r["shift_yx_px"]) < 1.0, rep
