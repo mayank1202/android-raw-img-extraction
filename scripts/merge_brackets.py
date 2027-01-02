@@ -41,6 +41,7 @@ FRAME = re.compile(r"^(?P<base>.+_\d{6,})_(?P<n>\d)$")
 FIELDS = ["capture", "status", "ghost_check", "flagged_percent", "left_out_percent", "largest_shift_px", "sensor", "iso",
           "exposure_s", "folder", "note"]
 CHANGED = 0.0005                    # share of clearly different pixels from which an old raw is replaced
+REPAIRED = 0.00001                  # the same for pixels that are more than twice or less than half as bright: holes in small lamps
 
 
 def find(src, frames):
@@ -91,12 +92,16 @@ def version(m):
 
 
 def changed(a, b, m):
-    """Does the new raw differ visibly from the old one? More than 5 % and 8 codes in more than CHANGED of the pixels."""
+    """Does the new raw differ visibly from the old one? More than 5 % and 8 codes in more than CHANGED of the pixels, or a factor of
+    two and 100 codes in more than REPAIRED of them."""
     a, b = (np.fromfile(p, "<u2").astype(np.float32) for p in (a, b))
     if a.size != b.size:
         return True
     d, black = np.abs(a - b), float(m["black_level"])
-    return float(((d > 8) & (d > 0.05 * np.abs(b - black))).mean()) > CHANGED
+    if float(((d > 8) & (d > 0.05 * np.abs(b - black))).mean()) > CHANGED:
+        return True
+    lo, hi = np.minimum(a, b) - black, np.maximum(a, b) - black
+    return float(((d > 100) & (hi > 2 * np.maximum(lo, 1))).mean()) > REPAIRED
 
 
 def copy(src, dst):
