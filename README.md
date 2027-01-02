@@ -13,6 +13,7 @@ other camera raws into Bayer mosaics and metadata for the AI-ISP / sensorsim pip
 | `dng_to_aiisp.py` | Convert Open Camera DNGs (+ JPEG) to sensorsim capture records (`inference` or `training` mode). |
 | `hdr_burst_to_aiisp.py` | Merge a bracketed burst of DNGs into one companded HDR raw + sensorsim-style JSON. Uses `dng_to_aiisp.py` from the same folder. |
 | `group_s24_captures.py` | Sort a folder of Open Camera RAW+JPG captures by lens, then by exposure bracket (DNGs, JPEGs and HDR JPEG of one shot). Report only unless `--out-dir` is given. Uses `dng_to_aiisp.py` from the same folder. |
+| `dxo_deepprime_to_sensorsim.py` | Convert DxO's DeepPRIME sample raws (or any zip / folder of Bayer camera raws: NEF, ARW, CR2, CR3, ORF, RW2, PEF, DNG) to sensorsim captures, with a training and an inference JSON per photo. Uses `dng_to_aiisp.py` and `extract_bayer.py` from the same folder. DxO allows its samples only for assessing DxO software: training needs the owners' permission. |
 
 The merge weights each exposure by its expected noise (DNG `NoiseProfile`) and keeps below-black samples,
 so blacks are not lifted. The merged raw and its preview have **no white balance**: the preview looks green.
@@ -126,6 +127,7 @@ python scripts/dng_to_aiisp.py --mode training DCIM/OpenCamera --out-dir data/s2
 python scripts/hdr_burst_to_aiisp.py IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
 python scripts/hdr_burst_to_aiisp.py --mode training --cct 4100 IMG_1.dng IMG_2.dng IMG_3.dng --out-dir data/s24/hdr
 python scripts/s24_dataset_to_aiisp.py DCIM/OpenCamera --out-dir data/s24/train
+python scripts/dxo_deepprime_to_sensorsim.py deepprime_images.zip --out-dir data/dxo
 ```
 
 `hdr_burst_to_aiisp.py` needs `dng_to_aiisp.py` in the same folder as the script. Run
